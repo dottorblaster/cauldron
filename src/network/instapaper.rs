@@ -306,13 +306,14 @@ impl InstapaperClient {
         path: &str,
         access_token: &str,
     ) -> Result<reqwest::RequestBuilder, InstapaperError> {
-        let authorization =
+        let mut authorization =
             HeaderValue::from_str(&format!("Bearer {access_token}")).map_err(|_| {
                 InstapaperError::Authentication {
                     status: 401,
                     message: Some("Access token contains invalid characters".to_string()),
                 }
             })?;
+        authorization.set_sensitive(true);
         Ok(self
             .client
             .request(method, self.endpoint(path))
@@ -355,9 +356,21 @@ fn parse_error_message(body: &str) -> Option<String> {
 }
 
 fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
+    parse_retry_after_at(headers, chrono::Utc::now())
+}
+
+fn parse_retry_after_at(
+    headers: &HeaderMap,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<Duration> {
     let value = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
-    let seconds = value.parse::<u64>().ok()?;
-    Some(Duration::from_secs(seconds))
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let retry_at = chrono::DateTime::parse_from_rfc2822(value)
+        .ok()?
+        .with_timezone(&chrono::Utc);
+    Some((retry_at - now).to_std().unwrap_or(Duration::ZERO))
 }
 
 fn map_status(
@@ -637,6 +650,18 @@ async fn archive_bookmark_at(
         return Err(error_from_response(response).await);
     }
 
+    let status = response.status().as_u16();
+    let body = response.text().await.map_err(InstapaperError::Transport)?;
+    if !body.trim().is_empty() {
+        let items: Vec<InstapaperResponse> = serde_json::from_str(&body)
+            .map_err(|error| InstapaperError::MalformedResponse(error.to_string()))?;
+        for item in items {
+            if let InstapaperResponse::Error(error) = item {
+                return Err(legacy_error(status, error));
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -833,6 +858,15 @@ mod tests {
         assert_eq!(user.username, "reader@example.com");
         assert_eq!(user.premium, Some(true));
         assert!(user.extra.contains_key("unknown"));
+    }
+
+    #[test]
+    fn authenticated_request_debug_redacts_bearer_token() {
+        let client = InstapaperClient::with_base_url("https://api.example.test");
+        let request = client.request(Method::GET, "/me", "secret-token").unwrap();
+        assert!(!format!("{request:?}").contains("secret-token"));
+        let built = request.build().unwrap();
+        assert!(!format!("{built:?}").contains("secret-token"));
     }
 
     #[tokio::test]
@@ -1084,6 +1118,82 @@ mod tests {
         }
     }
 
+    #[test]
+    fn parse_retry_after_supports_seconds_and_http_dates() {
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("120"));
+        let now = chrono::DateTime::parse_from_rfc2822("Wed, 21 Oct 2015 07:26:00 GMT")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert_eq!(
+            parse_retry_after_at(&headers, now),
+            Some(Duration::from_secs(120))
+        );
+
+        headers.insert(
+            RETRY_AFTER,
+            HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
+        );
+        assert_eq!(
+            parse_retry_after_at(&headers, now),
+            Some(Duration::from_secs(120))
+        );
+
+        let past = chrono::DateTime::parse_from_rfc2822("Wed, 21 Oct 2015 07:29:00 GMT")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert_eq!(parse_retry_after_at(&headers, past), Some(Duration::ZERO));
+    }
+
+    #[tokio::test]
+    async fn rate_limit_accepts_http_date_retry_after() {
+        let mut server = Server::new_async().await;
+        let retry_at = (chrono::Utc::now() + chrono::Duration::minutes(2))
+            .format("%a, %d %b %Y %H:%M:%S GMT")
+            .to_string();
+        let mock = server
+            .mock("GET", "/me")
+            .with_status(429)
+            .with_header("retry-after", &retry_at)
+            .create_async()
+            .await;
+
+        let client = InstapaperClient::with_base_url(server.url());
+        let error = client.get_current_user("secret-token").await.unwrap_err();
+
+        mock.assert_async().await;
+        match error {
+            InstapaperError::RateLimited { retry_after, .. } => {
+                let retry_after = retry_after.expect("retry-after duration");
+                assert!(retry_after > Duration::ZERO);
+                assert!(retry_after <= Duration::from_secs(120));
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn token_rate_limit_exposes_retry_after() {
+        let mut server = Server::new_async().await;
+        let mock = server
+            .mock("POST", "/api/1/oauth/access_token")
+            .with_status(429)
+            .with_header("retry-after", "30")
+            .create_async()
+            .await;
+
+        let client = client();
+        let result = authenticate_at(&client, &server.url(), "testuser", "testpass").await;
+
+        mock.assert_async().await;
+        assert!(matches!(
+            result,
+            Err(TokenError::RateLimited {
+                retry_after: Some(retry_after)
+            }) if retry_after == Duration::from_secs(30)
+        ));
+    }
+
     #[tokio::test]
     async fn token_errors_are_separate_from_api_errors() {
         let mut server = Server::new_async().await;
@@ -1236,6 +1346,25 @@ mod tests {
                 message: None
             })
         ));
+    }
+
+    #[tokio::test]
+    async fn test_archive_bookmark_error_payload_is_not_success() {
+        let mut server = Server::new_async().await;
+        let mock = server
+            .mock("POST", "/api/1/bookmarks/archive")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"[{"type":"error","error_code":1040,"message":"Rate limit exceeded"}]"#)
+            .create_async()
+            .await;
+
+        let client = client();
+        let tokens = create_test_tokens();
+        let result = archive_bookmark_at(&client, &server.url(), &tokens, 12345).await;
+
+        mock.assert_async().await;
+        assert!(matches!(result, Err(InstapaperError::RateLimited { .. })));
     }
 
     #[tokio::test]

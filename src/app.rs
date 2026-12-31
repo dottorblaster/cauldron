@@ -25,7 +25,6 @@ use crate::persistence::articles::{self, PersistedArticle};
 use crate::persistence::token::{self, TokenPair};
 use article_scraper::{FtrConfigEntry, FullTextParser, Readability};
 use auth_protocol::RedeemAuthResponse;
-use reqwest::Client;
 use std::collections::HashSet;
 use url::Url;
 
@@ -881,7 +880,7 @@ async fn get_html(source_url: Option<String>) -> String {
     if let Some(source_url) = source_url {
         match FullTextParser::download(
             &source_url,
-            &Client::new(),
+            &crate::article::publisher_client(),
             None,
             &FtrConfigEntry::default(),
         )

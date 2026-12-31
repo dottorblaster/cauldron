@@ -181,21 +181,21 @@ impl Component for LoginDialog {
 
                     match instapaper::authenticate(&client, &username, &password).await {
                         Ok(tokens) => {
-                            // Verify credentials and get username
-                            match instapaper::verify_credentials(&client, &tokens).await {
+                            let api = instapaper::InstapaperClient::new();
+                            match api.get_current_user(&tokens.oauth_token).await {
                                 Ok(user) => LoginCommandOutput::LoginSuccess(tokens, user.username),
                                 Err(_) => LoginCommandOutput::LoginSuccess(tokens, username),
                             }
                         }
-                        Err(instapaper::InstapaperError::InvalidCredentials) => {
+                        Err(instapaper::TokenError::InvalidCredentials) => {
                             LoginCommandOutput::LoginFailed(gettext("Invalid username or password"))
                         }
-                        Err(instapaper::InstapaperError::RateLimited) => {
+                        Err(instapaper::TokenError::RateLimited { .. }) => {
                             LoginCommandOutput::LoginFailed(gettext(
                                 "Rate limited. Please try again later",
                             ))
                         }
-                        Err(instapaper::InstapaperError::ServiceUnavailable) => {
+                        Err(instapaper::TokenError::ServiceUnavailable { .. }) => {
                             LoginCommandOutput::LoginFailed(gettext(
                                 "Instapaper is currently unavailable",
                             ))

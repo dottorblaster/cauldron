@@ -1,49 +1,168 @@
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
-use reqwest::Client;
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
+use reqwest::{Client, Method, Response, StatusCode};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::time::Duration;
 
 use crate::config::{CONSUMER_KEY, CONSUMER_SECRET};
 use crate::persistence::token::TokenPair;
 
 const BASE_URL: &str = "https://www.instapaper.com";
+pub const API_BASE_URL: &str = "https://www.instapaper.com/api/2";
+const REQUEST_TIMEOUT_SECONDS: u64 = 15;
 
 #[derive(Debug)]
 pub enum InstapaperError {
-    Network(reqwest::Error),
-    InvalidCredentials,
-    RateLimited,
-    ServiceUnavailable,
-    ParseError(String),
+    Authentication {
+        status: u16,
+        message: Option<String>,
+    },
+    Permission {
+        status: u16,
+        message: Option<String>,
+    },
+    Validation {
+        status: u16,
+        message: Option<String>,
+    },
+    QuotaExceeded {
+        status: u16,
+        message: Option<String>,
+    },
+    NotFound {
+        status: u16,
+        message: Option<String>,
+    },
+    RateLimited {
+        status: u16,
+        message: Option<String>,
+        retry_after: Option<Duration>,
+    },
+    Server {
+        status: u16,
+        message: Option<String>,
+    },
+    Redirect {
+        status: u16,
+    },
+    UnexpectedStatus {
+        status: u16,
+        message: Option<String>,
+    },
+    Transport(reqwest::Error),
+    MalformedResponse(String),
+}
+
+fn write_error(
+    f: &mut std::fmt::Formatter<'_>,
+    label: &str,
+    status: u16,
+    message: &Option<String>,
+) -> std::fmt::Result {
+    match message {
+        Some(message) => write!(f, "{label} (HTTP {status}): {message}"),
+        None => write!(f, "{label} (HTTP {status})"),
+    }
 }
 
 impl std::fmt::Display for InstapaperError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            InstapaperError::Network(err) => write!(f, "Network error: {}", err),
-            InstapaperError::InvalidCredentials => {
-                write!(f, "Invalid credentials. Please log in again.")
+            InstapaperError::Authentication { status, message } => {
+                write_error(f, "Authentication failed", *status, message)
             }
-            InstapaperError::RateLimited => write!(f, "Rate limited. Please try again later."),
-            InstapaperError::ServiceUnavailable => {
-                write!(f, "Instapaper service is currently unavailable.")
+            InstapaperError::Permission { status, message } => {
+                write_error(f, "Permission denied", *status, message)
             }
-            InstapaperError::ParseError(msg) => write!(f, "Failed to parse response: {}", msg),
+            InstapaperError::Validation { status, message } => {
+                write_error(f, "Invalid request", *status, message)
+            }
+            InstapaperError::QuotaExceeded { status, message } => {
+                write_error(f, "Quota exceeded", *status, message)
+            }
+            InstapaperError::NotFound { status, message } => {
+                write_error(f, "Not found", *status, message)
+            }
+            InstapaperError::RateLimited {
+                status, message, ..
+            } => write_error(f, "Rate limited", *status, message),
+            InstapaperError::Server { status, message } => {
+                write_error(f, "Instapaper service error", *status, message)
+            }
+            InstapaperError::Redirect { status } => {
+                write!(f, "Unexpected redirect (HTTP {status})")
+            }
+            InstapaperError::UnexpectedStatus { status, message } => {
+                write_error(f, "Instapaper API error", *status, message)
+            }
+            InstapaperError::Transport(err) => write!(f, "Network error: {}", err),
+            InstapaperError::MalformedResponse(msg) => {
+                write!(f, "Failed to parse response: {}", msg)
+            }
         }
     }
 }
 
+impl std::error::Error for InstapaperError {}
+
 impl From<reqwest::Error> for InstapaperError {
     fn from(err: reqwest::Error) -> Self {
-        InstapaperError::Network(err)
+        InstapaperError::Transport(err)
+    }
+}
+
+#[derive(Debug)]
+pub enum TokenError {
+    InvalidCredentials,
+    RateLimited { retry_after: Option<Duration> },
+    ServiceUnavailable { status: u16 },
+    UnexpectedStatus { status: u16 },
+    Transport(reqwest::Error),
+    MalformedResponse(String),
+}
+
+impl std::fmt::Display for TokenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TokenError::InvalidCredentials => write!(f, "Invalid credentials"),
+            TokenError::RateLimited { retry_after } => match retry_after {
+                Some(retry_after) => write!(
+                    f,
+                    "Rate limited; retry after {} seconds",
+                    retry_after.as_secs()
+                ),
+                None => write!(f, "Rate limited"),
+            },
+            TokenError::ServiceUnavailable { status } => {
+                write!(f, "Instapaper service is unavailable (HTTP {status})")
+            }
+            TokenError::UnexpectedStatus { status } => {
+                write!(f, "Unexpected token response (HTTP {status})")
+            }
+            TokenError::Transport(err) => write!(f, "Network error: {}", err),
+            TokenError::MalformedResponse(msg) => {
+                write!(f, "Failed to parse token response: {}", msg)
+            }
+        }
+    }
+}
+
+impl std::error::Error for TokenError {}
+
+impl From<reqwest::Error> for TokenError {
+    fn from(err: reqwest::Error) -> Self {
+        TokenError::Transport(err)
     }
 }
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct InstapaperUser {
-    #[allow(dead_code)]
-    pub user_id: i64,
+    #[serde(alias = "user_id")]
+    pub id: i64,
     pub username: String,
+    #[serde(default)]
+    pub premium: Option<bool>,
     #[serde(flatten)]
     #[allow(dead_code)]
     pub extra: HashMap<String, serde_json::Value>,
@@ -76,7 +195,6 @@ pub struct InstapaperBookmark {
     pub starred: String,
     #[serde(default)]
     pub tags: Vec<InstapaperTag>,
-    // Capture any other fields we don't explicitly need
     #[serde(flatten)]
     #[allow(dead_code)]
     pub extra: HashMap<String, serde_json::Value>,
@@ -85,7 +203,6 @@ pub struct InstapaperBookmark {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum InstapaperResponse {
-    User(InstapaperUser),
     Bookmark(InstapaperBookmark),
     #[allow(dead_code)]
     Meta(MetaResponse),
@@ -102,22 +219,28 @@ pub struct ErrorResponse {
 
 #[derive(Debug, Deserialize)]
 pub struct MetaResponse {
-    // Meta objects may have additional fields, but we don't need them
     #[serde(flatten)]
     #[allow(dead_code)]
     extra: HashMap<String, serde_json::Value>,
 }
 
-// Request structs for OAuth signing
+#[derive(Debug, Deserialize)]
+struct ApiErrorEnvelope {
+    error: ApiErrorBody,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiErrorBody {
+    #[serde(default)]
+    message: Option<String>,
+}
+
 #[derive(oauth1_request::Request)]
 struct XAuthRequest<'a> {
     x_auth_username: &'a str,
     x_auth_password: &'a str,
     x_auth_mode: &'a str,
 }
-
-#[derive(oauth1_request::Request)]
-struct EmptyRequest {}
 
 #[derive(oauth1_request::Request)]
 struct BookmarksListRequest {
@@ -136,18 +259,230 @@ struct BookmarkAddRequest<'a> {
     tags: &'a str,
 }
 
-pub fn client() -> Client {
-    reqwest::Client::new()
+#[derive(Clone)]
+pub struct InstapaperClient {
+    client: Client,
+    base_url: String,
 }
 
-/// Authenticate with Instapaper using xAuth
-/// Returns OAuth token pair on success
+impl Default for InstapaperClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InstapaperClient {
+    pub fn new() -> Self {
+        Self::with_base_url(API_BASE_URL)
+    }
+
+    pub fn with_base_url(base_url: impl Into<String>) -> Self {
+        Self::with_timeout(base_url, Duration::from_secs(REQUEST_TIMEOUT_SECONDS))
+    }
+
+    pub fn with_timeout(base_url: impl Into<String>, timeout: Duration) -> Self {
+        let client = Client::builder()
+            .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("Unable to build Instapaper API client");
+        Self {
+            client,
+            base_url: base_url.into(),
+        }
+    }
+
+    fn endpoint(&self, path: &str) -> String {
+        format!(
+            "{}/{}",
+            self.base_url.trim_end_matches('/'),
+            path.trim_start_matches('/')
+        )
+    }
+
+    fn request(
+        &self,
+        method: Method,
+        path: &str,
+        access_token: &str,
+    ) -> Result<reqwest::RequestBuilder, InstapaperError> {
+        let mut authorization =
+            HeaderValue::from_str(&format!("Bearer {access_token}")).map_err(|_| {
+                InstapaperError::Authentication {
+                    status: 401,
+                    message: Some("Access token contains invalid characters".to_string()),
+                }
+            })?;
+        authorization.set_sensitive(true);
+        Ok(self
+            .client
+            .request(method, self.endpoint(path))
+            .header(AUTHORIZATION, authorization)
+            .header(ACCEPT, "application/json"))
+    }
+
+    async fn send_json<T: DeserializeOwned>(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<T, InstapaperError> {
+        let response = request.send().await.map_err(InstapaperError::Transport)?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(error_from_response(response).await);
+        }
+        let body = response.text().await.map_err(InstapaperError::Transport)?;
+        serde_json::from_str(&body)
+            .map_err(|error| InstapaperError::MalformedResponse(error.to_string()))
+    }
+
+    pub async fn get_current_user(
+        &self,
+        access_token: &str,
+    ) -> Result<InstapaperUser, InstapaperError> {
+        let request = self.request(Method::GET, "/me", access_token)?;
+        self.send_json(request).await
+    }
+}
+
+fn parse_error_message(body: &str) -> Option<String> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    serde_json::from_str::<ApiErrorEnvelope>(trimmed)
+        .ok()
+        .and_then(|envelope| envelope.error.message)
+        .filter(|message| !message.is_empty())
+}
+
+fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
+    parse_retry_after_at(headers, chrono::Utc::now())
+}
+
+fn parse_retry_after_at(
+    headers: &HeaderMap,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<Duration> {
+    let value = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let retry_at = chrono::DateTime::parse_from_rfc2822(value)
+        .ok()?
+        .with_timezone(&chrono::Utc);
+    Some((retry_at - now).to_std().unwrap_or(Duration::ZERO))
+}
+
+fn map_status(
+    status: StatusCode,
+    message: Option<String>,
+    retry_after: Option<Duration>,
+) -> InstapaperError {
+    let status_code = status.as_u16();
+    match status_code {
+        400 => InstapaperError::Validation {
+            status: status_code,
+            message,
+        },
+        401 => InstapaperError::Authentication {
+            status: status_code,
+            message,
+        },
+        402 => InstapaperError::QuotaExceeded {
+            status: status_code,
+            message,
+        },
+        403 => InstapaperError::Permission {
+            status: status_code,
+            message,
+        },
+        404 => InstapaperError::NotFound {
+            status: status_code,
+            message,
+        },
+        429 => InstapaperError::RateLimited {
+            status: status_code,
+            message,
+            retry_after,
+        },
+        300..=399 => InstapaperError::Redirect {
+            status: status_code,
+        },
+        500..=599 => InstapaperError::Server {
+            status: status_code,
+            message,
+        },
+        _ => InstapaperError::UnexpectedStatus {
+            status: status_code,
+            message,
+        },
+    }
+}
+
+async fn error_from_response(response: Response) -> InstapaperError {
+    let status = response.status();
+    let retry_after = parse_retry_after(response.headers());
+    let message = match response.text().await {
+        Ok(body) => parse_error_message(&body),
+        Err(_) => None,
+    };
+    map_status(status, message, retry_after)
+}
+
+fn legacy_error(status: u16, error: ErrorResponse) -> InstapaperError {
+    if error.error_code == 1040 {
+        InstapaperError::RateLimited {
+            status,
+            message: Some(error.message),
+            retry_after: None,
+        }
+    } else {
+        InstapaperError::UnexpectedStatus {
+            status,
+            message: Some(format!("API error {}: {}", error.error_code, error.message)),
+        }
+    }
+}
+
+fn token_error_from_response(response: &Response) -> Option<TokenError> {
+    let status = response.status();
+    if status.is_success() {
+        return None;
+    }
+    let retry_after = parse_retry_after(response.headers());
+    Some(match status.as_u16() {
+        401 => TokenError::InvalidCredentials,
+        429 => TokenError::RateLimited { retry_after },
+        500..=599 => TokenError::ServiceUnavailable {
+            status: status.as_u16(),
+        },
+        other => TokenError::UnexpectedStatus { status: other },
+    })
+}
+
+pub fn client() -> Client {
+    Client::builder()
+        .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECONDS))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("Unable to build HTTP client")
+}
+
 pub async fn authenticate(
     client: &Client,
     username: &str,
     password: &str,
-) -> Result<TokenPair, InstapaperError> {
-    let url = format!("{}/api/1/oauth/access_token", BASE_URL);
+) -> Result<TokenPair, TokenError> {
+    authenticate_at(client, BASE_URL, username, password).await
+}
+
+async fn authenticate_at(
+    client: &Client,
+    base_url: &str,
+    username: &str,
+    password: &str,
+) -> Result<TokenPair, TokenError> {
+    let url = format!("{}/api/1/oauth/access_token", base_url);
 
     let request = XAuthRequest {
         x_auth_username: username,
@@ -155,7 +490,6 @@ pub async fn authenticate(
         x_auth_mode: "client_auth",
     };
 
-    // For xAuth, we use empty token credentials (only consumer credentials)
     let token = oauth1_request::Token::from_parts(CONSUMER_KEY, CONSUMER_SECRET, "", "");
 
     let auth_header = oauth1_request::post(&url, &request, &token, oauth1_request::HmacSha1::new());
@@ -178,17 +512,12 @@ pub async fn authenticate(
 
     let response = client.post(&url).headers(headers).body(body).send().await?;
 
-    if response.status() == 401 {
-        return Err(InstapaperError::InvalidCredentials);
-    }
-
-    if response.status() == 503 {
-        return Err(InstapaperError::ServiceUnavailable);
+    if let Some(error) = token_error_from_response(&response) {
+        return Err(error);
     }
 
     let text = response.text().await?;
 
-    // Response format: oauth_token=xxx&oauth_token_secret=yyy
     let mut oauth_token = String::new();
     let mut oauth_token_secret = String::new();
 
@@ -204,7 +533,7 @@ pub async fn authenticate(
     }
 
     if oauth_token.is_empty() || oauth_token_secret.is_empty() {
-        return Err(InstapaperError::ParseError(
+        return Err(TokenError::MalformedResponse(
             "Failed to parse OAuth tokens".to_string(),
         ));
     }
@@ -215,64 +544,19 @@ pub async fn authenticate(
     })
 }
 
-pub async fn verify_credentials(
-    client: &Client,
-    tokens: &TokenPair,
-) -> Result<InstapaperUser, InstapaperError> {
-    let url = format!("{}/api/1/account/verify_credentials", BASE_URL);
-
-    let request = EmptyRequest {};
-    let token = oauth1_request::Token::from_parts(
-        CONSUMER_KEY,
-        CONSUMER_SECRET,
-        &tokens.oauth_token,
-        &tokens.oauth_token_secret,
-    );
-
-    let auth_header = oauth1_request::post(&url, &request, &token, oauth1_request::HmacSha1::new());
-
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        AUTHORIZATION,
-        HeaderValue::from_str(&auth_header).expect("Invalid auth header"),
-    );
-
-    let response = client.post(&url).headers(headers).send().await?;
-
-    if response.status() == 401 {
-        return Err(InstapaperError::InvalidCredentials);
-    }
-
-    let items: Vec<InstapaperResponse> = response
-        .json()
-        .await
-        .map_err(|e| InstapaperError::ParseError(format!("Failed to parse response: {}", e)))?;
-
-    for item in items {
-        if let InstapaperResponse::User(user) = item {
-            return Ok(user);
-        }
-        if let InstapaperResponse::Error(err) = item {
-            if err.error_code == 1040 {
-                return Err(InstapaperError::RateLimited);
-            }
-            return Err(InstapaperError::ParseError(format!(
-                "API error {}: {}",
-                err.error_code, err.message
-            )));
-        }
-    }
-
-    Err(InstapaperError::ParseError(
-        "No user in response".to_string(),
-    ))
-}
-
 pub async fn get_bookmarks(
     client: &Client,
     tokens: &TokenPair,
 ) -> Result<Vec<InstapaperBookmark>, InstapaperError> {
-    let url = format!("{}/api/1/bookmarks/list", BASE_URL);
+    get_bookmarks_at(client, BASE_URL, tokens).await
+}
+
+async fn get_bookmarks_at(
+    client: &Client,
+    base_url: &str,
+    tokens: &TokenPair,
+) -> Result<Vec<InstapaperBookmark>, InstapaperError> {
+    let url = format!("{}/api/1/bookmarks/list", base_url);
 
     let request = BookmarksListRequest { limit: 500 };
     let token = oauth1_request::Token::from_parts(
@@ -301,30 +585,23 @@ pub async fn get_bookmarks(
         .send()
         .await?;
 
-    if response.status() == 401 {
-        return Err(InstapaperError::InvalidCredentials);
+    if !response.status().is_success() {
+        return Err(error_from_response(response).await);
     }
 
-    // Instapaper returns an array with meta, user, and bookmark objects
-    let items: Vec<InstapaperResponse> = response
-        .json()
-        .await
-        .map_err(|e| InstapaperError::ParseError(format!("Failed to parse response: {}", e)))?;
+    let status = response.status().as_u16();
+    let body = response.text().await.map_err(InstapaperError::Transport)?;
+    let items: Vec<InstapaperResponse> = serde_json::from_str(&body)
+        .map_err(|error| InstapaperError::MalformedResponse(error.to_string()))?;
 
-    println!("Parsed {} items from Instapaper API", items.len());
-
-    let bookmarks: Vec<InstapaperBookmark> = items
-        .into_iter()
-        .filter_map(|item| {
-            if let InstapaperResponse::Bookmark(bookmark) = item {
-                Some(bookmark)
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    println!("Extracted {} bookmarks", bookmarks.len());
+    let mut bookmarks = Vec::new();
+    for item in items {
+        match item {
+            InstapaperResponse::Bookmark(bookmark) => bookmarks.push(bookmark),
+            InstapaperResponse::Error(error) => return Err(legacy_error(status, error)),
+            _ => {}
+        }
+    }
 
     Ok(bookmarks)
 }
@@ -334,7 +611,16 @@ pub async fn archive_bookmark(
     tokens: &TokenPair,
     bookmark_id: i64,
 ) -> Result<(), InstapaperError> {
-    let url = format!("{}/api/1/bookmarks/archive", BASE_URL);
+    archive_bookmark_at(client, BASE_URL, tokens, bookmark_id).await
+}
+
+async fn archive_bookmark_at(
+    client: &Client,
+    base_url: &str,
+    tokens: &TokenPair,
+    bookmark_id: i64,
+) -> Result<(), InstapaperError> {
+    let url = format!("{}/api/1/bookmarks/archive", base_url);
 
     let request = BookmarkArchiveRequest { bookmark_id };
     let token = oauth1_request::Token::from_parts(
@@ -360,8 +646,20 @@ pub async fn archive_bookmark(
 
     let response = client.post(&url).headers(headers).body(body).send().await?;
 
-    if response.status() == 401 {
-        return Err(InstapaperError::InvalidCredentials);
+    if !response.status().is_success() {
+        return Err(error_from_response(response).await);
+    }
+
+    let status = response.status().as_u16();
+    let body = response.text().await.map_err(InstapaperError::Transport)?;
+    if !body.trim().is_empty() {
+        let items: Vec<InstapaperResponse> = serde_json::from_str(&body)
+            .map_err(|error| InstapaperError::MalformedResponse(error.to_string()))?;
+        for item in items {
+            if let InstapaperResponse::Error(error) = item {
+                return Err(legacy_error(status, error));
+            }
+        }
     }
 
     Ok(())
@@ -373,7 +671,17 @@ pub async fn add_bookmark(
     url: &str,
     tags: &[String],
 ) -> Result<InstapaperBookmark, InstapaperError> {
-    let api_url = format!("{}/api/1/bookmarks/add", BASE_URL);
+    add_bookmark_at(client, BASE_URL, tokens, url, tags).await
+}
+
+async fn add_bookmark_at(
+    client: &Client,
+    base_url: &str,
+    tokens: &TokenPair,
+    url: &str,
+    tags: &[String],
+) -> Result<InstapaperBookmark, InstapaperError> {
+    let api_url = format!("{}/api/1/bookmarks/add", base_url);
 
     let tags_str = if !tags.is_empty() {
         let tags_json: Vec<serde_json::Value> = tags
@@ -421,34 +729,24 @@ pub async fn add_bookmark(
         .send()
         .await?;
 
-    println!("add_bookmark status: {}", response.status());
-
-    if response.status() == 401 {
-        return Err(InstapaperError::InvalidCredentials);
+    if !response.status().is_success() {
+        return Err(error_from_response(response).await);
     }
 
-    // Instapaper returns an array with the newly added bookmark
+    let status = response.status().as_u16();
     let text = response.text().await?;
-    println!("add_bookmark response: {}", text);
     let items: Vec<InstapaperResponse> = serde_json::from_str(&text)
-        .map_err(|e| InstapaperError::ParseError(format!("Failed to parse response: {}", e)))?;
+        .map_err(|error| InstapaperError::MalformedResponse(error.to_string()))?;
 
     for item in items {
-        if let InstapaperResponse::Bookmark(bookmark) = item {
-            return Ok(bookmark);
-        }
-        if let InstapaperResponse::Error(err) = item {
-            if err.error_code == 1040 {
-                return Err(InstapaperError::RateLimited);
-            }
-            return Err(InstapaperError::ParseError(format!(
-                "API error {}: {}",
-                err.error_code, err.message
-            )));
+        match item {
+            InstapaperResponse::Bookmark(bookmark) => return Ok(bookmark),
+            InstapaperResponse::Error(error) => return Err(legacy_error(status, error)),
+            _ => {}
         }
     }
 
-    Err(InstapaperError::ParseError(
+    Err(InstapaperError::MalformedResponse(
         "No bookmark in response".to_string(),
     ))
 }
@@ -475,9 +773,8 @@ mod tests {
             .create_async()
             .await;
 
-        let client = Client::new();
-        let result =
-            authenticate_with_base_url(&client, "testuser", "testpass", &server.url()).await;
+        let client = client();
+        let result = authenticate_at(&client, &server.url(), "testuser", "testpass").await;
 
         mock.assert_async().await;
         assert!(result.is_ok());
@@ -495,12 +792,11 @@ mod tests {
             .create_async()
             .await;
 
-        let client = Client::new();
-        let result =
-            authenticate_with_base_url(&client, "testuser", "wrongpass", &server.url()).await;
+        let client = client();
+        let result = authenticate_at(&client, &server.url(), "testuser", "wrongpass").await;
 
         mock.assert_async().await;
-        assert!(matches!(result, Err(InstapaperError::InvalidCredentials)));
+        assert!(matches!(result, Err(TokenError::InvalidCredentials)));
     }
 
     #[tokio::test]
@@ -512,12 +808,14 @@ mod tests {
             .create_async()
             .await;
 
-        let client = Client::new();
-        let result =
-            authenticate_with_base_url(&client, "testuser", "testpass", &server.url()).await;
+        let client = client();
+        let result = authenticate_at(&client, &server.url(), "testuser", "testpass").await;
 
         mock.assert_async().await;
-        assert!(matches!(result, Err(InstapaperError::ServiceUnavailable)));
+        assert!(matches!(
+            result,
+            Err(TokenError::ServiceUnavailable { status: 503 })
+        ));
     }
 
     #[tokio::test]
@@ -530,70 +828,394 @@ mod tests {
             .create_async()
             .await;
 
-        let client = Client::new();
-        let result =
-            authenticate_with_base_url(&client, "testuser", "testpass", &server.url()).await;
+        let client = client();
+        let result = authenticate_at(&client, &server.url(), "testuser", "testpass").await;
 
         mock.assert_async().await;
-        assert!(matches!(result, Err(InstapaperError::ParseError(_))));
+        assert!(matches!(result, Err(TokenError::MalformedResponse(_))));
     }
 
     #[tokio::test]
-    async fn test_verify_credentials_success() {
+    async fn current_user_success_and_bearer_header() {
         let mut server = Server::new_async().await;
         let mock = server
-            .mock("POST", "/api/1/account/verify_credentials")
+            .mock("GET", "/me")
+            .match_header("authorization", "Bearer secret-token")
+            .match_header("accept", "application/json")
             .with_status(200)
             .with_header("content-type", "application/json")
-            .with_body(r#"[{"type":"user","user_id":12345,"username":"testuser"}]"#)
+            .with_body(
+                r#"{"id":42,"username":"reader@example.com","premium":true,"unknown":{"nested":true}}"#,
+            )
             .create_async()
             .await;
 
-        let client = Client::new();
-        let tokens = create_test_tokens();
-        let result = verify_credentials_with_base_url(&client, &tokens, &server.url()).await;
+        let client = InstapaperClient::with_base_url(server.url());
+        let user = client.get_current_user("secret-token").await.unwrap();
 
         mock.assert_async().await;
-        assert!(result.is_ok());
-        let user = result.unwrap();
-        assert_eq!(user.user_id, 12345);
-        assert_eq!(user.username, "testuser");
+        assert_eq!(user.id, 42);
+        assert_eq!(user.username, "reader@example.com");
+        assert_eq!(user.premium, Some(true));
+        assert!(user.extra.contains_key("unknown"));
+    }
+
+    #[test]
+    fn authenticated_request_debug_redacts_bearer_token() {
+        let client = InstapaperClient::with_base_url("https://api.example.test");
+        let request = client.request(Method::GET, "/me", "secret-token").unwrap();
+        assert!(!format!("{request:?}").contains("secret-token"));
+        let built = request.build().unwrap();
+        assert!(!format!("{built:?}").contains("secret-token"));
     }
 
     #[tokio::test]
-    async fn test_verify_credentials_invalid() {
+    async fn current_user_rejects_malformed_success_json() {
         let mut server = Server::new_async().await;
         let mock = server
-            .mock("POST", "/api/1/account/verify_credentials")
-            .with_status(401)
-            .create_async()
-            .await;
-
-        let client = Client::new();
-        let tokens = create_test_tokens();
-        let result = verify_credentials_with_base_url(&client, &tokens, &server.url()).await;
-
-        mock.assert_async().await;
-        assert!(matches!(result, Err(InstapaperError::InvalidCredentials)));
-    }
-
-    #[tokio::test]
-    async fn test_verify_credentials_rate_limited() {
-        let mut server = Server::new_async().await;
-        let mock = server
-            .mock("POST", "/api/1/account/verify_credentials")
+            .mock("GET", "/me")
             .with_status(200)
             .with_header("content-type", "application/json")
-            .with_body(r#"[{"type":"error","error_code":1040,"message":"Rate limit exceeded"}]"#)
+            .with_body(r#"{"id":"42","username":"reader"}"#)
             .create_async()
             .await;
 
-        let client = Client::new();
-        let tokens = create_test_tokens();
-        let result = verify_credentials_with_base_url(&client, &tokens, &server.url()).await;
+        let client = InstapaperClient::with_base_url(server.url());
+        let error = client.get_current_user("secret-token").await.unwrap_err();
 
         mock.assert_async().await;
-        assert!(matches!(result, Err(InstapaperError::RateLimited)));
+        assert!(matches!(error, InstapaperError::MalformedResponse(_)));
+        assert!(!format!("{error}").contains("secret-token"));
+        assert!(!format!("{error:?}").contains("secret-token"));
+    }
+
+    #[tokio::test]
+    async fn current_user_times_out() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                std::thread::sleep(Duration::from_millis(300));
+            }
+        });
+
+        let client =
+            InstapaperClient::with_timeout(format!("http://{address}"), Duration::from_millis(50));
+        let error = client.get_current_user("secret-token").await.unwrap_err();
+
+        assert!(matches!(
+            error,
+            InstapaperError::Transport(ref err) if err.is_timeout()
+        ));
+        assert!(!format!("{error:?}").contains("secret-token"));
+    }
+
+    #[tokio::test]
+    async fn current_user_rejects_redirects() {
+        let mut server = Server::new_async().await;
+        let base_url = server.url();
+        let target = server
+            .mock("GET", "/redirected")
+            .expect(0)
+            .with_status(200)
+            .with_body(r#"{"id":1,"username":"redirected"}"#)
+            .create_async()
+            .await;
+        let redirect = server
+            .mock("GET", "/me")
+            .with_status(302)
+            .with_header("location", &format!("{base_url}/redirected"))
+            .create_async()
+            .await;
+
+        let client = InstapaperClient::with_base_url(base_url);
+        let error = client.get_current_user("secret-token").await.unwrap_err();
+
+        redirect.assert_async().await;
+        target.assert_async().await;
+        assert!(matches!(error, InstapaperError::Redirect { status: 302 }));
+    }
+
+    #[tokio::test]
+    async fn maps_http_errors_with_json_bodies() {
+        let cases = [
+            (400u16, "validation"),
+            (401, "authentication"),
+            (402, "quota"),
+            (403, "permission"),
+            (404, "not_found"),
+            (429, "rate_limited"),
+            (500, "server"),
+            (503, "server"),
+        ];
+
+        for (status, category) in cases {
+            let mut server = Server::new_async().await;
+            let message = format!("error {status}");
+            let body = format!(r#"{{"error":{{"code":{status},"message":"{message}"}}}}"#);
+            let mock = server
+                .mock("GET", "/me")
+                .with_status(status as usize)
+                .with_header("content-type", "application/json")
+                .with_body(body)
+                .create_async()
+                .await;
+
+            let client = InstapaperClient::with_base_url(server.url());
+            let error = client.get_current_user("secret-token").await.unwrap_err();
+
+            mock.assert_async().await;
+            match (category, &error) {
+                (
+                    "validation",
+                    InstapaperError::Validation {
+                        status: actual,
+                        message: actual_message,
+                    },
+                )
+                | (
+                    "authentication",
+                    InstapaperError::Authentication {
+                        status: actual,
+                        message: actual_message,
+                    },
+                )
+                | (
+                    "quota",
+                    InstapaperError::QuotaExceeded {
+                        status: actual,
+                        message: actual_message,
+                    },
+                )
+                | (
+                    "permission",
+                    InstapaperError::Permission {
+                        status: actual,
+                        message: actual_message,
+                    },
+                )
+                | (
+                    "not_found",
+                    InstapaperError::NotFound {
+                        status: actual,
+                        message: actual_message,
+                    },
+                )
+                | (
+                    "rate_limited",
+                    InstapaperError::RateLimited {
+                        status: actual,
+                        message: actual_message,
+                        ..
+                    },
+                )
+                | (
+                    "server",
+                    InstapaperError::Server {
+                        status: actual,
+                        message: actual_message,
+                    },
+                ) => {
+                    assert_eq!(*actual, status);
+                    assert_eq!(actual_message.as_deref(), Some(message.as_str()));
+                }
+                _ => panic!("unexpected error for status {status}: {error:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn maps_http_errors_with_non_json_or_empty_bodies() {
+        let cases = [
+            (400u16, "not json"),
+            (401, ""),
+            (402, "<html>payment required</html>"),
+            (403, "denied"),
+            (404, ""),
+            (429, "slow down"),
+            (500, "oops"),
+            (503, ""),
+        ];
+
+        for (status, body) in cases {
+            let mut server = Server::new_async().await;
+            let mock = server
+                .mock("GET", "/me")
+                .with_status(status as usize)
+                .with_body(body)
+                .create_async()
+                .await;
+
+            let client = InstapaperClient::with_base_url(server.url());
+            let error = client.get_current_user("secret-token").await.unwrap_err();
+
+            mock.assert_async().await;
+            match &error {
+                InstapaperError::Validation {
+                    status: actual,
+                    message,
+                }
+                | InstapaperError::Authentication {
+                    status: actual,
+                    message,
+                }
+                | InstapaperError::QuotaExceeded {
+                    status: actual,
+                    message,
+                }
+                | InstapaperError::Permission {
+                    status: actual,
+                    message,
+                }
+                | InstapaperError::NotFound {
+                    status: actual,
+                    message,
+                }
+                | InstapaperError::RateLimited {
+                    status: actual,
+                    message,
+                    ..
+                }
+                | InstapaperError::Server {
+                    status: actual,
+                    message,
+                } => {
+                    assert_eq!(*actual, status);
+                    assert!(message.is_none());
+                }
+                _ => panic!("unexpected error for status {status}: {error:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rate_limit_exposes_retry_after() {
+        let mut server = Server::new_async().await;
+        let mock = server
+            .mock("GET", "/me")
+            .with_status(429)
+            .with_header("retry-after", "120")
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"error":{"code":429,"message":"Rate limit exceeded"}}"#)
+            .create_async()
+            .await;
+
+        let client = InstapaperClient::with_base_url(server.url());
+        let error = client.get_current_user("secret-token").await.unwrap_err();
+
+        mock.assert_async().await;
+        match error {
+            InstapaperError::RateLimited {
+                status,
+                message,
+                retry_after,
+            } => {
+                assert_eq!(status, 429);
+                assert_eq!(message.as_deref(), Some("Rate limit exceeded"));
+                assert_eq!(retry_after, Some(Duration::from_secs(120)));
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_retry_after_supports_seconds_and_http_dates() {
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("120"));
+        let now = chrono::DateTime::parse_from_rfc2822("Wed, 21 Oct 2015 07:26:00 GMT")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert_eq!(
+            parse_retry_after_at(&headers, now),
+            Some(Duration::from_secs(120))
+        );
+
+        headers.insert(
+            RETRY_AFTER,
+            HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
+        );
+        assert_eq!(
+            parse_retry_after_at(&headers, now),
+            Some(Duration::from_secs(120))
+        );
+
+        let past = chrono::DateTime::parse_from_rfc2822("Wed, 21 Oct 2015 07:29:00 GMT")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert_eq!(parse_retry_after_at(&headers, past), Some(Duration::ZERO));
+    }
+
+    #[tokio::test]
+    async fn rate_limit_accepts_http_date_retry_after() {
+        let mut server = Server::new_async().await;
+        let retry_at = (chrono::Utc::now() + chrono::Duration::minutes(2))
+            .format("%a, %d %b %Y %H:%M:%S GMT")
+            .to_string();
+        let mock = server
+            .mock("GET", "/me")
+            .with_status(429)
+            .with_header("retry-after", &retry_at)
+            .create_async()
+            .await;
+
+        let client = InstapaperClient::with_base_url(server.url());
+        let error = client.get_current_user("secret-token").await.unwrap_err();
+
+        mock.assert_async().await;
+        match error {
+            InstapaperError::RateLimited { retry_after, .. } => {
+                let retry_after = retry_after.expect("retry-after duration");
+                assert!(retry_after > Duration::ZERO);
+                assert!(retry_after <= Duration::from_secs(120));
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn token_rate_limit_exposes_retry_after() {
+        let mut server = Server::new_async().await;
+        let mock = server
+            .mock("POST", "/api/1/oauth/access_token")
+            .with_status(429)
+            .with_header("retry-after", "30")
+            .create_async()
+            .await;
+
+        let client = client();
+        let result = authenticate_at(&client, &server.url(), "testuser", "testpass").await;
+
+        mock.assert_async().await;
+        assert!(matches!(
+            result,
+            Err(TokenError::RateLimited {
+                retry_after: Some(retry_after)
+            }) if retry_after == Duration::from_secs(30)
+        ));
+    }
+
+    #[tokio::test]
+    async fn token_errors_are_separate_from_api_errors() {
+        let mut server = Server::new_async().await;
+        let mock = server
+            .mock("GET", "/me")
+            .with_status(400)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"error":"invalid_grant","error_description":"bad code"}"#)
+            .create_async()
+            .await;
+
+        let client = InstapaperClient::with_base_url(server.url());
+        let error = client.get_current_user("secret-token").await.unwrap_err();
+
+        mock.assert_async().await;
+        assert!(matches!(
+            error,
+            InstapaperError::Validation {
+                status: 400,
+                message: None
+            }
+        ));
     }
 
     #[tokio::test]
@@ -603,17 +1225,19 @@ mod tests {
             .mock("POST", "/api/1/bookmarks/list")
             .with_status(200)
             .with_header("content-type", "application/json")
-            .with_body(r#"[
+            .with_body(
+                r#"[
                 {"type":"meta"},
                 {"type":"user","user_id":123,"username":"test"},
                 {"type":"bookmark","bookmark_id":1,"title":"Test Article","url":"https://example.com","description":"Test desc","time":1234567890.0,"progress":0.0,"hash":"abc","starred":"0"}
-            ]"#)
+            ]"#,
+            )
             .create_async()
             .await;
 
-        let client = Client::new();
+        let client = client();
         let tokens = create_test_tokens();
-        let result = get_bookmarks_with_base_url(&client, &tokens, &server.url()).await;
+        let result = get_bookmarks_at(&client, &server.url(), &tokens).await;
 
         mock.assert_async().await;
         assert!(result.is_ok());
@@ -633,12 +1257,34 @@ mod tests {
             .create_async()
             .await;
 
-        let client = Client::new();
+        let client = client();
         let tokens = create_test_tokens();
-        let result = get_bookmarks_with_base_url(&client, &tokens, &server.url()).await;
+        let result = get_bookmarks_at(&client, &server.url(), &tokens).await;
 
         mock.assert_async().await;
-        assert!(matches!(result, Err(InstapaperError::InvalidCredentials)));
+        assert!(matches!(
+            result,
+            Err(InstapaperError::Authentication { status: 401, .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_get_bookmarks_error_item_is_not_empty_success() {
+        let mut server = Server::new_async().await;
+        let mock = server
+            .mock("POST", "/api/1/bookmarks/list")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"[{"type":"error","error_code":1040,"message":"Rate limit exceeded"}]"#)
+            .create_async()
+            .await;
+
+        let client = client();
+        let tokens = create_test_tokens();
+        let result = get_bookmarks_at(&client, &server.url(), &tokens).await;
+
+        mock.assert_async().await;
+        assert!(matches!(result, Err(InstapaperError::RateLimited { .. })));
     }
 
     #[tokio::test]
@@ -650,9 +1296,9 @@ mod tests {
             .create_async()
             .await;
 
-        let client = Client::new();
+        let client = client();
         let tokens = create_test_tokens();
-        let result = archive_bookmark_with_base_url(&client, &tokens, 12345, &server.url()).await;
+        let result = archive_bookmark_at(&client, &server.url(), &tokens, 12345).await;
 
         mock.assert_async().await;
         assert!(result.is_ok());
@@ -667,12 +1313,58 @@ mod tests {
             .create_async()
             .await;
 
-        let client = Client::new();
+        let client = client();
         let tokens = create_test_tokens();
-        let result = archive_bookmark_with_base_url(&client, &tokens, 12345, &server.url()).await;
+        let result = archive_bookmark_at(&client, &server.url(), &tokens, 12345).await;
 
         mock.assert_async().await;
-        assert!(matches!(result, Err(InstapaperError::InvalidCredentials)));
+        assert!(matches!(
+            result,
+            Err(InstapaperError::Authentication { status: 401, .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_archive_bookmark_server_error_is_not_success() {
+        let mut server = Server::new_async().await;
+        let mock = server
+            .mock("POST", "/api/1/bookmarks/archive")
+            .with_status(500)
+            .with_body("not json")
+            .create_async()
+            .await;
+
+        let client = client();
+        let tokens = create_test_tokens();
+        let result = archive_bookmark_at(&client, &server.url(), &tokens, 12345).await;
+
+        mock.assert_async().await;
+        assert!(matches!(
+            result,
+            Err(InstapaperError::Server {
+                status: 500,
+                message: None
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_archive_bookmark_error_payload_is_not_success() {
+        let mut server = Server::new_async().await;
+        let mock = server
+            .mock("POST", "/api/1/bookmarks/archive")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"[{"type":"error","error_code":1040,"message":"Rate limit exceeded"}]"#)
+            .create_async()
+            .await;
+
+        let client = client();
+        let tokens = create_test_tokens();
+        let result = archive_bookmark_at(&client, &server.url(), &tokens, 12345).await;
+
+        mock.assert_async().await;
+        assert!(matches!(result, Err(InstapaperError::RateLimited { .. })));
     }
 
     #[tokio::test]
@@ -682,20 +1374,22 @@ mod tests {
             .mock("POST", "/api/1/bookmarks/add")
             .with_status(200)
             .with_header("content-type", "application/json")
-            .with_body(r#"[
+            .with_body(
+                r#"[
                 {"type":"bookmark","bookmark_id":999,"title":"New Article","url":"https://example.com/new","description":"","time":1234567890.0,"progress":0.0,"hash":"xyz","starred":"0"}
-            ]"#)
+            ]"#,
+            )
             .create_async()
             .await;
 
-        let client = Client::new();
+        let client = client();
         let tokens = create_test_tokens();
-        let result = add_bookmark_with_base_url(
+        let result = add_bookmark_at(
             &client,
+            &server.url(),
             &tokens,
             "https://example.com/new",
             &[],
-            &server.url(),
         )
         .await;
 
@@ -715,19 +1409,22 @@ mod tests {
             .create_async()
             .await;
 
-        let client = Client::new();
+        let client = client();
         let tokens = create_test_tokens();
-        let result = add_bookmark_with_base_url(
+        let result = add_bookmark_at(
             &client,
+            &server.url(),
             &tokens,
             "https://example.com/new",
             &[],
-            &server.url(),
         )
         .await;
 
         mock.assert_async().await;
-        assert!(matches!(result, Err(InstapaperError::InvalidCredentials)));
+        assert!(matches!(
+            result,
+            Err(InstapaperError::Authentication { status: 401, .. })
+        ));
     }
 
     #[tokio::test]
@@ -741,19 +1438,19 @@ mod tests {
             .create_async()
             .await;
 
-        let client = Client::new();
+        let client = client();
         let tokens = create_test_tokens();
-        let result = add_bookmark_with_base_url(
+        let result = add_bookmark_at(
             &client,
+            &server.url(),
             &tokens,
             "https://example.com/new",
             &[],
-            &server.url(),
         )
         .await;
 
         mock.assert_async().await;
-        assert!(matches!(result, Err(InstapaperError::RateLimited)));
+        assert!(matches!(result, Err(InstapaperError::RateLimited { .. })));
     }
 
     #[tokio::test]
@@ -763,21 +1460,23 @@ mod tests {
             .mock("POST", "/api/1/bookmarks/add")
             .with_status(200)
             .with_header("content-type", "application/json")
-            .with_body(r#"[
+            .with_body(
+                r#"[
                 {"type":"bookmark","bookmark_id":1000,"title":"Tagged Article","url":"https://example.com/tagged","description":"","time":0.0,"progress":0.0,"hash":"","starred":"0","tags":[{"id":1,"name":"Rust"},{"id":2,"name":"Programming"}]}
-            ]"#)
+            ]"#,
+            )
             .create_async()
             .await;
 
-        let client = Client::new();
+        let client = client();
         let tokens = create_test_tokens();
         let tags = vec!["Rust".to_string(), "Programming".to_string()];
-        let result = add_bookmark_with_base_url(
+        let result = add_bookmark_at(
             &client,
+            &server.url(),
             &tokens,
             "https://example.com/tagged",
             &tags,
-            &server.url(),
         )
         .await;
 
@@ -788,288 +1487,6 @@ mod tests {
         assert_eq!(bookmark.tags.len(), 2);
         assert_eq!(bookmark.tags[0].name, "Rust");
         assert_eq!(bookmark.tags[1].name, "Programming");
-    }
-
-    async fn authenticate_with_base_url(
-        client: &Client,
-        username: &str,
-        password: &str,
-        base_url: &str,
-    ) -> Result<TokenPair, InstapaperError> {
-        let url = format!("{}/api/1/oauth/access_token", base_url);
-        let request = XAuthRequest {
-            x_auth_username: username,
-            x_auth_password: password,
-            x_auth_mode: "client_auth",
-        };
-
-        let token = oauth1_request::Token::from_parts(CONSUMER_KEY, CONSUMER_SECRET, "", "");
-        let auth_header =
-            oauth1_request::post(&url, &request, &token, oauth1_request::HmacSha1::new());
-
-        let mut headers = HeaderMap::new();
-        headers.insert(AUTHORIZATION, HeaderValue::from_str(&auth_header).unwrap());
-        headers.insert(
-            CONTENT_TYPE,
-            HeaderValue::from_static("application/x-www-form-urlencoded"),
-        );
-
-        let body = format!(
-            "x_auth_username={}&x_auth_password={}&x_auth_mode=client_auth",
-            urlencoding::encode(username),
-            urlencoding::encode(password)
-        );
-
-        let response = client.post(&url).headers(headers).body(body).send().await?;
-
-        if response.status() == 401 {
-            return Err(InstapaperError::InvalidCredentials);
-        }
-        if response.status() == 503 {
-            return Err(InstapaperError::ServiceUnavailable);
-        }
-
-        let text = response.text().await?;
-        let mut oauth_token = String::new();
-        let mut oauth_token_secret = String::new();
-
-        for pair in text.split('&') {
-            let mut parts = pair.splitn(2, '=');
-            if let (Some(key), Some(value)) = (parts.next(), parts.next()) {
-                match key {
-                    "oauth_token" => oauth_token = value.to_string(),
-                    "oauth_token_secret" => oauth_token_secret = value.to_string(),
-                    _ => {}
-                }
-            }
-        }
-
-        if oauth_token.is_empty() || oauth_token_secret.is_empty() {
-            return Err(InstapaperError::ParseError(
-                "Failed to parse OAuth tokens".to_string(),
-            ));
-        }
-
-        Ok(TokenPair {
-            oauth_token,
-            oauth_token_secret,
-        })
-    }
-
-    async fn verify_credentials_with_base_url(
-        client: &Client,
-        tokens: &TokenPair,
-        base_url: &str,
-    ) -> Result<InstapaperUser, InstapaperError> {
-        let url = format!("{}/api/1/account/verify_credentials", base_url);
-        let request = EmptyRequest {};
-        let token = oauth1_request::Token::from_parts(
-            CONSUMER_KEY,
-            CONSUMER_SECRET,
-            &tokens.oauth_token,
-            &tokens.oauth_token_secret,
-        );
-
-        let auth_header =
-            oauth1_request::post(&url, &request, &token, oauth1_request::HmacSha1::new());
-        let mut headers = HeaderMap::new();
-        headers.insert(AUTHORIZATION, HeaderValue::from_str(&auth_header).unwrap());
-
-        let response = client.post(&url).headers(headers).send().await?;
-
-        if response.status() == 401 {
-            return Err(InstapaperError::InvalidCredentials);
-        }
-
-        let items: Vec<InstapaperResponse> = response
-            .json()
-            .await
-            .map_err(|e| InstapaperError::ParseError(format!("Failed to parse response: {}", e)))?;
-
-        for item in items {
-            if let InstapaperResponse::User(user) = item {
-                return Ok(user);
-            }
-            if let InstapaperResponse::Error(err) = item {
-                if err.error_code == 1040 {
-                    return Err(InstapaperError::RateLimited);
-                }
-                return Err(InstapaperError::ParseError(format!(
-                    "API error {}: {}",
-                    err.error_code, err.message
-                )));
-            }
-        }
-
-        Err(InstapaperError::ParseError(
-            "No user in response".to_string(),
-        ))
-    }
-
-    async fn get_bookmarks_with_base_url(
-        client: &Client,
-        tokens: &TokenPair,
-        base_url: &str,
-    ) -> Result<Vec<InstapaperBookmark>, InstapaperError> {
-        let url = format!("{}/api/1/bookmarks/list", base_url);
-        let request = BookmarksListRequest { limit: 500 };
-        let token = oauth1_request::Token::from_parts(
-            CONSUMER_KEY,
-            CONSUMER_SECRET,
-            &tokens.oauth_token,
-            &tokens.oauth_token_secret,
-        );
-
-        let auth_header =
-            oauth1_request::post(&url, &request, &token, oauth1_request::HmacSha1::new());
-        let mut headers = HeaderMap::new();
-        headers.insert(AUTHORIZATION, HeaderValue::from_str(&auth_header).unwrap());
-        headers.insert(
-            CONTENT_TYPE,
-            HeaderValue::from_static("application/x-www-form-urlencoded"),
-        );
-
-        let response = client
-            .post(&url)
-            .headers(headers)
-            .body("limit=500")
-            .send()
-            .await?;
-
-        if response.status() == 401 {
-            return Err(InstapaperError::InvalidCredentials);
-        }
-
-        let items: Vec<InstapaperResponse> = response
-            .json()
-            .await
-            .map_err(|e| InstapaperError::ParseError(format!("Failed to parse response: {}", e)))?;
-
-        let bookmarks = items
-            .into_iter()
-            .filter_map(|item| {
-                if let InstapaperResponse::Bookmark(b) = item {
-                    Some(b)
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        Ok(bookmarks)
-    }
-
-    async fn archive_bookmark_with_base_url(
-        client: &Client,
-        tokens: &TokenPair,
-        bookmark_id: i64,
-        base_url: &str,
-    ) -> Result<(), InstapaperError> {
-        let url = format!("{}/api/1/bookmarks/archive", base_url);
-        let request = BookmarkArchiveRequest { bookmark_id };
-        let token = oauth1_request::Token::from_parts(
-            CONSUMER_KEY,
-            CONSUMER_SECRET,
-            &tokens.oauth_token,
-            &tokens.oauth_token_secret,
-        );
-
-        let auth_header =
-            oauth1_request::post(&url, &request, &token, oauth1_request::HmacSha1::new());
-        let mut headers = HeaderMap::new();
-        headers.insert(AUTHORIZATION, HeaderValue::from_str(&auth_header).unwrap());
-        headers.insert(
-            CONTENT_TYPE,
-            HeaderValue::from_static("application/x-www-form-urlencoded"),
-        );
-
-        let body = format!("bookmark_id={}", bookmark_id);
-        let response = client.post(&url).headers(headers).body(body).send().await?;
-
-        if response.status() == 401 {
-            return Err(InstapaperError::InvalidCredentials);
-        }
-
-        Ok(())
-    }
-
-    async fn add_bookmark_with_base_url(
-        client: &Client,
-        tokens: &TokenPair,
-        url: &str,
-        tags: &[String],
-        base_url: &str,
-    ) -> Result<InstapaperBookmark, InstapaperError> {
-        let api_url = format!("{}/api/1/bookmarks/add", base_url);
-
-        let tags_str = if !tags.is_empty() {
-            let tags_json: Vec<serde_json::Value> = tags
-                .iter()
-                .map(|t| serde_json::json!({"name": t}))
-                .collect();
-            serde_json::to_string(&tags_json).unwrap()
-        } else {
-            String::new()
-        };
-
-        let request = BookmarkAddRequest {
-            url,
-            tags: &tags_str,
-        };
-        let token = oauth1_request::Token::from_parts(
-            CONSUMER_KEY,
-            CONSUMER_SECRET,
-            &tokens.oauth_token,
-            &tokens.oauth_token_secret,
-        );
-
-        let auth_header =
-            oauth1_request::post(&api_url, &request, &token, oauth1_request::HmacSha1::new());
-        let mut headers = HeaderMap::new();
-        headers.insert(AUTHORIZATION, HeaderValue::from_str(&auth_header).unwrap());
-        headers.insert(
-            CONTENT_TYPE,
-            HeaderValue::from_static("application/x-www-form-urlencoded"),
-        );
-
-        let mut body = format!("url={}", urlencoding::encode(url));
-        if !tags_str.is_empty() {
-            body.push_str(&format!("&tags={}", urlencoding::encode(&tags_str)));
-        }
-        let response = client
-            .post(&api_url)
-            .headers(headers)
-            .body(body)
-            .send()
-            .await?;
-
-        if response.status() == 401 {
-            return Err(InstapaperError::InvalidCredentials);
-        }
-
-        let items: Vec<InstapaperResponse> = response
-            .json()
-            .await
-            .map_err(|e| InstapaperError::ParseError(format!("Failed to parse response: {}", e)))?;
-
-        for item in items {
-            if let InstapaperResponse::Bookmark(bookmark) = item {
-                return Ok(bookmark);
-            }
-            if let InstapaperResponse::Error(err) = item {
-                if err.error_code == 1040 {
-                    return Err(InstapaperError::RateLimited);
-                }
-                return Err(InstapaperError::ParseError(format!(
-                    "API error {}: {}",
-                    err.error_code, err.message
-                )));
-            }
-        }
-
-        Err(InstapaperError::ParseError(
-            "No bookmark in response".to_string(),
-        ))
     }
 
     #[test]

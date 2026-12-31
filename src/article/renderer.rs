@@ -573,9 +573,7 @@ impl ArticleRenderer {
     ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
         eprintln!("Loading image from: {}", url);
 
-        let client = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
-            .build()?;
+        let client = image_client()?;
 
         let response = client.get(url).send()?;
         eprintln!("Got response with status: {}", response.status());
@@ -667,6 +665,12 @@ impl ArticleRenderer {
 
         result
     }
+}
+
+pub(crate) fn image_client() -> Result<reqwest::blocking::Client, reqwest::Error> {
+    reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
 }
 
 pub struct ArticleRendererWidgets {}
@@ -1031,5 +1035,25 @@ mod tests {
             tester.find_all_widgets_by_css_class("pill").is_empty(),
             "No pills should be rendered when there are no tags"
         );
+    }
+
+    #[test]
+    fn image_client_sends_no_instapaper_authorization() {
+        let mut server = mockito::Server::new();
+        let mock = server
+            .mock("GET", "/image")
+            .match_header("authorization", mockito::Matcher::Missing)
+            .with_status(200)
+            .with_body("bytes")
+            .create();
+
+        let response = image_client()
+            .unwrap()
+            .get(format!("{}/image", server.url()))
+            .send()
+            .unwrap();
+
+        assert_eq!(response.status(), 200);
+        mock.assert();
     }
 }

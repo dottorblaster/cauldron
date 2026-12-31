@@ -158,6 +158,13 @@ impl Article {
     }
 }
 
+pub fn publisher_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .expect("Unable to build publisher client")
+}
+
 pub fn parse_instapaper_response(bookmarks: Vec<InstapaperBookmark>) -> Vec<Article> {
     let mut parsed_articles: Vec<Article> = bookmarks
         .iter()
@@ -452,5 +459,26 @@ mod tests {
             widget_inspection::find_all_descendants_by_css_class(&suffix, "pill").is_empty(),
             "Articles without tags should not render any pills"
         );
+    }
+
+    #[tokio::test]
+    async fn publisher_client_sends_no_instapaper_authorization() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("GET", "/article")
+            .match_header("authorization", mockito::Matcher::Missing)
+            .with_status(200)
+            .with_body("<html></html>")
+            .create_async()
+            .await;
+
+        let response = publisher_client()
+            .get(format!("{}/article", server.url()))
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), 200);
+        mock.assert_async().await;
     }
 }

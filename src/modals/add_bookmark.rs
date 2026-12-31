@@ -195,12 +195,12 @@ impl Component for AddBookmarkDialog {
 
                     match instapaper::add_bookmark(&client, &tokens, &url, &tags).await {
                         Ok(_) => AddBookmarkCommandOutput::AddSuccess,
-                        Err(instapaper::InstapaperError::InvalidCredentials) => {
+                        Err(instapaper::InstapaperError::Authentication { .. }) => {
                             AddBookmarkCommandOutput::AddFailed(gettext(
                                 "Invalid credentials. Please log in again",
                             ))
                         }
-                        Err(instapaper::InstapaperError::RateLimited) => {
+                        Err(instapaper::InstapaperError::RateLimited { .. }) => {
                             AddBookmarkCommandOutput::AddFailed(gettext(
                                 "Rate limited. Please try again later",
                             ))

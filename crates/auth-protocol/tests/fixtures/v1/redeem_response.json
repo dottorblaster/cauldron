@@ -1,0 +1,8 @@
+{
+  "token_type": "Bearer",
+  "access_token": "access-token",
+  "user": {
+    "id": 42,
+    "username": "reader@example.com"
+  }
+}

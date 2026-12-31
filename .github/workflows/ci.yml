@@ -21,6 +21,41 @@ jobs:
         run: echo -e "" >> src/config.rs
       - name: Run cargo fmt
         run: cargo fmt --all -- --check
+      - name: Run broker cargo fmt
+        run: cargo fmt --manifest-path services/oauth-broker/Cargo.toml -- --check
+
+  protocol:
+    name: Auth Protocol
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rs/toolchain@v1
+        with:
+          profile: minimal
+          toolchain: stable
+          override: true
+      - name: Test shared protocol crate
+        run: cargo test -p auth-protocol
+
+  oauth-broker:
+    name: OAuth Broker
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: services/oauth-broker
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rs/toolchain@v1
+        with:
+          profile: minimal
+          toolchain: stable
+          override: true
+      - name: Install WASM target
+        run: rustup target add wasm32-unknown-unknown
+      - name: Test broker protocol logic
+        run: cargo test
+      - name: Compile Worker for WASM
+        run: cargo check --target wasm32-unknown-unknown
 
   test:
     name: Tests

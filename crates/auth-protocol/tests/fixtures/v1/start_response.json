@@ -1,0 +1,5 @@
+{
+  "attempt_id": "0123456789abcdef0123456789abcdef",
+  "launch_url": "https://auth.example.test/v1/auth/authorize?attempt=0123456789abcdef0123456789abcdef&launch=launch-token",
+  "expires_at": 1800000600
+}

@@ -2,11 +2,12 @@
 Name=Cauldron
 Comment=Instapaper native client for GNOME
 Type=Application
-Exec=cauldron
+Exec=cauldron %U
 Terminal=false
 Categories=GNOME;GTK;Network;Feed;
 # Translators: Search terms to find this application. Do NOT translate or localize the semicolons! The list MUST also end with a semicolon!
 Keywords=GNOME;GTK;Network;Feed;Instapaper;
 # Translators: Do NOT translate or transliterate this text (this is an icon file name)!
 Icon=@icon@
+MimeType=x-scheme-handler/@scheme@;
 StartupNotify=true

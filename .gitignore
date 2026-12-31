@@ -1,4 +1,9 @@
 /target/
+/services/oauth-broker/target/
+/services/oauth-broker/build/
+/services/oauth-broker/.wrangler/
+/services/oauth-broker/.dev.vars
+/services/oauth-broker/node_modules/
 /build/
 /_build/
 /builddir/

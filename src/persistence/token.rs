@@ -6,10 +6,19 @@ use std::fs::File;
 use std::io::Read;
 use std::io::Write;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct TokenPair {
     pub oauth_token: String,
     pub oauth_token_secret: String,
+}
+
+impl std::fmt::Debug for TokenPair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenPair")
+            .field("oauth_token", &"[REDACTED]")
+            .field("oauth_token_secret", &"[REDACTED]")
+            .finish()
+    }
 }
 
 pub fn save_tokens(tokens: &TokenPair) -> Result<()> {

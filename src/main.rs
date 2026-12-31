@@ -4,6 +4,7 @@ mod app;
 mod article;
 mod modals;
 mod network;
+mod oauth;
 mod persistence;
 
 #[cfg(test)]
@@ -11,6 +12,7 @@ pub mod testing;
 
 use config::{APP_ID, GETTEXT_PACKAGE, LOCALEDIR, RESOURCES_FILE};
 use gettextrs::gettext;
+use gtk::gio::prelude::{ApplicationExtManual, FileExt};
 use gtk::prelude::{ApplicationExt, GtkApplicationExt, GtkWindowExt};
 use gtk::{gio, glib};
 use relm4::{
@@ -49,6 +51,13 @@ fn main() {
     app.set_resource_base_path(Some("/it/dottorblaster/cauldron/"));
     app.set_application_id(Some(APP_ID));
     app.set_flags(gio::ApplicationFlags::HANDLES_OPEN);
+
+    let uri_sender = oauth::install_uri_channel();
+    app.connect_open(move |_, files, _| {
+        for file in files {
+            let _ = uri_sender.send(file.uri().to_string());
+        }
+    });
 
     let mut actions = RelmActionGroup::<AppActionGroup>::new();
 

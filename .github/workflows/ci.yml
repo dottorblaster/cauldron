@@ -50,7 +50,8 @@ jobs:
           profile: minimal
           toolchain: stable
           override: true
-          targets: wasm32-unknown-unknown
+      - name: Install WASM target
+        run: rustup target add wasm32-unknown-unknown
       - name: Test broker protocol logic
         run: cargo test
       - name: Compile Worker for WASM

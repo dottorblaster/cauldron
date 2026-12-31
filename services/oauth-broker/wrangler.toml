@@ -22,7 +22,7 @@ simple = { limit = 30, period = 60 }
 
 [vars]
 BROKER_PUBLIC_ORIGIN = "https://cauldron-auth.dottorblaster.it"
-INSTAPAPER_CLIENT_ID = ""
+INSTAPAPER_CLIENT_ID = "0704162325db4d75af2628e26eb4abdf"
 
 [[routes]]
 pattern = "cauldron-auth.dottorblaster.it"

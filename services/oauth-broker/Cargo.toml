@@ -1,0 +1,21 @@
+[package]
+name = "cauldron-oauth-broker"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+auth-protocol = { path = "../../crates/auth-protocol" }
+hex = "0.4"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.10"
+url = "2.5.9"
+urlencoding = "2.1"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+worker = "0.10.0"

@@ -8,3 +8,5 @@ pub const RESOURCES_FILE: &str = concat!(@PKGDATADIR@, "/resources.gresource");
 pub const VERSION: &str = @VERSION@;
 pub const CONSUMER_KEY: &str = @CONSUMER_KEY@;
 pub const CONSUMER_SECRET: &str = @CONSUMER_SECRET@;
+pub const OAUTH_SCHEME: &str = @OAUTH_SCHEME@;
+pub const OAUTH_BROKER_URL: &str = @OAUTH_BROKER_URL@;

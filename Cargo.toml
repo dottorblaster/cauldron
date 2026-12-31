@@ -1,3 +1,9 @@
+[workspace]
+resolver = "2"
+members = ["crates/auth-protocol"]
+default-members = ["."]
+exclude = ["services/oauth-broker"]
+
 [package]
 name = "cauldron"
 version = "1.0.0"
@@ -10,6 +16,7 @@ lto = true
 
 [dependencies]
 article_scraper = { git = "https://gitlab.com/news-flash/article_scraper.git" }
+auth-protocol = { path = "crates/auth-protocol" }
 gettext-rs = { version = "0.9", features = ["gettext-system"] }
 relm4 = { version = "0.11.0", features = ["libadwaita", "gnome_50"] }
 tracing = "0.1.44"
@@ -26,6 +33,7 @@ flume = "0.12.0"
 scraper = "0.29.0"
 html-escape = "0.3"
 chrono = "0.4"
+sha2 = "0.10"
 
 [dev-dependencies]
 mockito = "1.7"

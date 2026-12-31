@@ -35,6 +35,7 @@ gettext_package = meson.project_name()
 
 if get_option('profile') == 'development'
   profile = 'Devel'
+  oauth_scheme = base_id + '.devel'
   vcs_tag = run_command('git', 'rev-parse', '--short', 'HEAD', check: false).stdout().strip()
   if vcs_tag == ''
     version_suffix = '-devel'
@@ -46,6 +47,16 @@ else
   profile = ''
   version_suffix = ''
   application_id = base_id
+  oauth_scheme = base_id
+endif
+
+oauth_broker_url = get_option('oauth_broker_url')
+if oauth_broker_url == ''
+  if profile == 'Devel'
+    oauth_broker_url = 'http://localhost:8787'
+  else
+    oauth_broker_url = 'https://cauldron-auth.dottorblaster.it'
+  endif
 endif
 
 consumer_key = get_option('consumer_key')

@@ -46,6 +46,16 @@ flatpak install --user org.gnome.Sdk//50 org.gnome.Platform//50 org.freedesktop.
 flatpak-builder --user flatpak_app build-aux/it.dottorblaster.cauldron.Devel.json
 ```
 
+## Authentication broker
+
+Browser-based Instapaper OAuth 2 sign-in uses the Rust Cloudflare Worker in
+`services/oauth-broker`, with shared protocol types in `crates/auth-protocol`.
+The broker holds the Instapaper client secret as a Worker Secret and is not
+part of the desktop dependency graph. See
+[`services/oauth-broker/README.md`](services/oauth-broker/README.md) for
+development and production callback configuration, deployment, secret rotation
+and rollback.
+
 ## Running the project
 
 Once the project is build, run the command below. Please note that these commands are just for demonstration purposes. Normally this would be handled by your IDE, such as GNOME Builder or VS Code with the Flatpak extension.

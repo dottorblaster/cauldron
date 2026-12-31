@@ -1,0 +1,25 @@
+name = "cauldron-oauth-broker-dev"
+main = "build/worker/shim.mjs"
+compatibility_date = "2026-09-01"
+workers_dev = true
+
+[build]
+command = "worker-build"
+
+[durable_objects]
+bindings = [
+  { name = "AUTH_ATTEMPTS", class_name = "AuthAttempt" }
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["AuthAttempt"]
+
+[[ratelimits]]
+name = "AUTH_RATE_LIMITER"
+namespace_id = "1002"
+simple = { limit = 60, period = 60 }
+
+[vars]
+BROKER_PUBLIC_ORIGIN = "http://localhost:8787"
+INSTAPAPER_CLIENT_ID = ""

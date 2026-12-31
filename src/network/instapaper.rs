@@ -155,10 +155,6 @@ pub async fn authenticate(
         x_auth_mode: "client_auth",
     };
 
-    println!(
-        "consumer key: {:?}, consumer secret: {:?}, user: {:?}, pass: {:?}",
-        CONSUMER_KEY, CONSUMER_SECRET, username, password
-    );
     // For xAuth, we use empty token credentials (only consumer credentials)
     let token = oauth1_request::Token::from_parts(CONSUMER_KEY, CONSUMER_SECRET, "", "");
 

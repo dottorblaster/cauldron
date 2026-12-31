@@ -20,9 +20,11 @@ use crate::modals::about::AboutDialog;
 use crate::modals::add_bookmark::{AddBookmarkDialog, AddBookmarkOutput};
 use crate::modals::login::{LoginDialog, LoginOutput};
 use crate::network::instapaper;
+use crate::oauth;
 use crate::persistence::articles::{self, PersistedArticle};
 use crate::persistence::token::{self, TokenPair};
 use article_scraper::{FtrConfigEntry, FullTextParser, Readability};
+use auth_protocol::RedeemAuthResponse;
 use reqwest::Client;
 use std::collections::HashSet;
 use url::Url;
@@ -37,6 +39,7 @@ pub(super) struct App {
     article_item_id: Option<String>,
     toaster: Toaster,
     login_dialog: Option<Controller<LoginDialog>>,
+    pending_login: Option<oauth::PendingAttempt>,
     add_bookmark_dialog: Option<Controller<AddBookmarkDialog>>,
     article_renderer: Controller<ArticleRenderer>,
     search_mode: bool,
@@ -71,6 +74,7 @@ pub(super) enum AppMsg {
     UpdateSearchQuery(String),
     ClearSearch,
     SetTagFilter(Option<String>),
+    AuthUri(String),
 }
 
 #[derive(Debug)]
@@ -80,6 +84,7 @@ pub(super) enum CommandMsg {
     ArticleArchived(String),
     OpenUrl(String),
     BookmarkAdded,
+    OAuthCompleted(RedeemAuthResponse),
     Error(String),
 }
 
@@ -340,6 +345,7 @@ impl Component for App {
             loading: false,
             toaster: Toaster::default(),
             login_dialog: None,
+            pending_login: None,
             add_bookmark_dialog: None,
             article_renderer,
             search_mode: false,
@@ -359,6 +365,16 @@ impl Component for App {
         let article_renderer_widget = model.article_renderer.widget();
 
         let widgets = view_output!();
+
+        if let Some(receiver) = oauth::take_uri_receiver() {
+            let uri_sender = sender.clone();
+            glib::timeout_add_local(std::time::Duration::from_millis(50), move || {
+                while let Ok(uri) = receiver.try_recv() {
+                    uri_sender.input(AppMsg::AuthUri(uri));
+                }
+                glib::ControlFlow::Continue
+            });
+        }
 
         let mut actions = RelmActionGroup::<WindowActionGroup>::new();
 
@@ -453,9 +469,11 @@ impl Component for App {
                 sender.input(AppMsg::RefreshArticles);
             }
             AppMsg::LoginCancelled => {
+                self.pending_login = None;
                 self.login_dialog = None;
             }
             AppMsg::Logout => {
+                self.pending_login = None;
                 let _ = token::clear_tokens();
                 let _ = articles::clear_articles();
                 self.tokens = None;
@@ -585,6 +603,37 @@ impl Component for App {
                 self.selected_tag = tag;
                 self.rebuild_article_list();
             }
+            AppMsg::AuthUri(uri) => {
+                let Some(pending) = self.pending_login.as_ref() else {
+                    let toast = adw::Toast::builder()
+                        .title(&gettext("Sign-in callback was not recognized"))
+                        .timeout(3)
+                        .build();
+                    self.toaster.add_toast(toast);
+                    return;
+                };
+                let handoff = match pending.validate_callback(&uri) {
+                    Ok(handoff) => handoff,
+                    Err(_) => {
+                        let toast = adw::Toast::builder()
+                            .title(&gettext("Sign-in callback was rejected"))
+                            .timeout(3)
+                            .build();
+                        self.toaster.add_toast(toast);
+                        return;
+                    }
+                };
+                let pending = self.pending_login.take().expect("pending login");
+                sender.oneshot_command(async move {
+                    let client = oauth::client();
+                    match oauth::redeem(&client, oauth::broker_url(), &pending, handoff).await {
+                        Ok(response) => CommandMsg::OAuthCompleted(response),
+                        Err(error) => {
+                            CommandMsg::Error(format!("{}: {}", gettext("Login failed"), error))
+                        }
+                    }
+                });
+            }
         }
     }
 
@@ -670,6 +719,12 @@ impl Component for App {
                 self.toaster.add_toast(toast);
                 sender.input(AppMsg::RefreshArticles);
             }
+            CommandMsg::OAuthCompleted(response) => {
+                let tokens = oauth::tokens_from_response(&response);
+                let username = response.user.username;
+                self.pending_login = None;
+                sender.input(AppMsg::LoginCompleted(tokens, username));
+            }
             CommandMsg::Error(error) => {
                 self.loading = false;
                 let toast = adw::Toast::builder().title(&error).timeout(5).build();
@@ -679,6 +734,7 @@ impl Component for App {
     }
 
     fn shutdown(&mut self, widgets: &mut Self::Widgets, _output: relm4::Sender<Self::Output>) {
+        self.pending_login = None;
         let current_articles: Vec<PersistedArticle> = self
             .all_articles
             .iter()

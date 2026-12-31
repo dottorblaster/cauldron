@@ -1,0 +1,29 @@
+name = "cauldron-oauth-broker"
+main = "build/worker/shim.mjs"
+compatibility_date = "2026-09-01"
+workers_dev = false
+
+[build]
+command = "worker-build --release"
+
+[durable_objects]
+bindings = [
+  { name = "AUTH_ATTEMPTS", class_name = "AuthAttempt" }
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["AuthAttempt"]
+
+[[ratelimits]]
+name = "AUTH_RATE_LIMITER"
+namespace_id = "1001"
+simple = { limit = 30, period = 60 }
+
+[vars]
+BROKER_PUBLIC_ORIGIN = "https://cauldron-auth.dottorblaster.it"
+INSTAPAPER_CLIENT_ID = ""
+
+[[routes]]
+pattern = "cauldron-auth.dottorblaster.it"
+custom_domain = true

@@ -1,0 +1,6 @@
+{
+  "error": {
+    "code": "authorization_denied",
+    "message": "The user denied the authorization request"
+  }
+}

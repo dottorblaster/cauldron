@@ -32,3 +32,9 @@ option(
                'the build so they are assumed to be in `{meson.project_source_root()}/cargo`.'
 )
 
+option(
+  'oauth_broker_url',
+  type: 'string',
+  value: '',
+  description: 'Base URL of the Cauldron OAuth broker. Defaults to the production or development broker for the selected profile.'
+)

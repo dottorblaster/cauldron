@@ -1,0 +1,6 @@
+{
+  "protocol_version": 1,
+  "attempt_id": "0123456789abcdef0123456789abcdef",
+  "handoff": "handoff-token",
+  "verifier": "verifier-token"
+}

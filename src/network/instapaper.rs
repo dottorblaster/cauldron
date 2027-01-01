@@ -653,18 +653,16 @@ async fn get_bookmarks_at(
     let mut bookmarks = Vec::new();
     let mut seen_ids = HashSet::new();
     let mut offset = 0usize;
+    let mut received = BOOKMARKS_PAGE_SIZE;
 
-    loop {
+    while received == BOOKMARKS_PAGE_SIZE {
         let page = fetch_bookmark_page(client, base_url, &authorization, offset).await?;
-        let received = page.bookmarks.len();
-        for bookmark in page.bookmarks {
-            if seen_ids.insert(bookmark.id) {
-                bookmarks.push(bookmark);
-            }
-        }
-        if received < BOOKMARKS_PAGE_SIZE {
-            break;
-        }
+        received = page.bookmarks.len();
+        bookmarks.extend(
+            page.bookmarks
+                .into_iter()
+                .filter(|bookmark| seen_ids.insert(bookmark.id)),
+        );
         offset += received;
     }
 

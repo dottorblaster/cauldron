@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use crate::config::{CONSUMER_KEY, CONSUMER_SECRET};
-use crate::persistence::token::TokenPair;
+use crate::persistence::token::Credentials;
 
 const BASE_URL: &str = "https://www.instapaper.com";
 pub const API_BASE_URL: &str = "https://www.instapaper.com/api/2";
@@ -472,7 +472,7 @@ pub async fn authenticate(
     client: &Client,
     username: &str,
     password: &str,
-) -> Result<TokenPair, TokenError> {
+) -> Result<Credentials, TokenError> {
     authenticate_at(client, BASE_URL, username, password).await
 }
 
@@ -481,7 +481,7 @@ async fn authenticate_at(
     base_url: &str,
     username: &str,
     password: &str,
-) -> Result<TokenPair, TokenError> {
+) -> Result<Credentials, TokenError> {
     let url = format!("{}/api/1/oauth/access_token", base_url);
 
     let request = XAuthRequest {
@@ -538,15 +538,12 @@ async fn authenticate_at(
         ));
     }
 
-    Ok(TokenPair {
-        oauth_token,
-        oauth_token_secret,
-    })
+    Ok(Credentials::new(oauth_token).with_legacy_secret(oauth_token_secret))
 }
 
 pub async fn get_bookmarks(
     client: &Client,
-    tokens: &TokenPair,
+    tokens: &Credentials,
 ) -> Result<Vec<InstapaperBookmark>, InstapaperError> {
     get_bookmarks_at(client, BASE_URL, tokens).await
 }
@@ -554,16 +551,17 @@ pub async fn get_bookmarks(
 async fn get_bookmarks_at(
     client: &Client,
     base_url: &str,
-    tokens: &TokenPair,
+    tokens: &Credentials,
 ) -> Result<Vec<InstapaperBookmark>, InstapaperError> {
     let url = format!("{}/api/1/bookmarks/list", base_url);
 
     let request = BookmarksListRequest { limit: 500 };
+    let secret = tokens.oauth_token_secret.clone().unwrap_or_default();
     let token = oauth1_request::Token::from_parts(
         CONSUMER_KEY,
         CONSUMER_SECRET,
-        &tokens.oauth_token,
-        &tokens.oauth_token_secret,
+        &tokens.access_token,
+        &secret,
     );
 
     let auth_header = oauth1_request::post(&url, &request, &token, oauth1_request::HmacSha1::new());
@@ -608,7 +606,7 @@ async fn get_bookmarks_at(
 
 pub async fn archive_bookmark(
     client: &Client,
-    tokens: &TokenPair,
+    tokens: &Credentials,
     bookmark_id: i64,
 ) -> Result<(), InstapaperError> {
     archive_bookmark_at(client, BASE_URL, tokens, bookmark_id).await
@@ -617,17 +615,18 @@ pub async fn archive_bookmark(
 async fn archive_bookmark_at(
     client: &Client,
     base_url: &str,
-    tokens: &TokenPair,
+    tokens: &Credentials,
     bookmark_id: i64,
 ) -> Result<(), InstapaperError> {
     let url = format!("{}/api/1/bookmarks/archive", base_url);
 
     let request = BookmarkArchiveRequest { bookmark_id };
+    let secret = tokens.oauth_token_secret.clone().unwrap_or_default();
     let token = oauth1_request::Token::from_parts(
         CONSUMER_KEY,
         CONSUMER_SECRET,
-        &tokens.oauth_token,
-        &tokens.oauth_token_secret,
+        &tokens.access_token,
+        &secret,
     );
 
     let auth_header = oauth1_request::post(&url, &request, &token, oauth1_request::HmacSha1::new());
@@ -667,7 +666,7 @@ async fn archive_bookmark_at(
 
 pub async fn add_bookmark(
     client: &Client,
-    tokens: &TokenPair,
+    tokens: &Credentials,
     url: &str,
     tags: &[String],
 ) -> Result<InstapaperBookmark, InstapaperError> {
@@ -677,7 +676,7 @@ pub async fn add_bookmark(
 async fn add_bookmark_at(
     client: &Client,
     base_url: &str,
-    tokens: &TokenPair,
+    tokens: &Credentials,
     url: &str,
     tags: &[String],
 ) -> Result<InstapaperBookmark, InstapaperError> {
@@ -697,11 +696,12 @@ async fn add_bookmark_at(
         url,
         tags: &tags_str,
     };
+    let secret = tokens.oauth_token_secret.clone().unwrap_or_default();
     let token = oauth1_request::Token::from_parts(
         CONSUMER_KEY,
         CONSUMER_SECRET,
-        &tokens.oauth_token,
-        &tokens.oauth_token_secret,
+        &tokens.access_token,
+        &secret,
     );
 
     let auth_header =
@@ -756,11 +756,8 @@ mod tests {
     use super::*;
     use mockito::Server;
 
-    fn create_test_tokens() -> TokenPair {
-        TokenPair {
-            oauth_token: "test_token".to_string(),
-            oauth_token_secret: "test_secret".to_string(),
-        }
+    fn create_test_tokens() -> Credentials {
+        Credentials::new("test_token").with_legacy_secret("test_secret")
     }
 
     #[tokio::test]
@@ -779,8 +776,8 @@ mod tests {
         mock.assert_async().await;
         assert!(result.is_ok());
         let tokens = result.unwrap();
-        assert_eq!(tokens.oauth_token, "token123");
-        assert_eq!(tokens.oauth_token_secret, "secret456");
+        assert_eq!(tokens.access_token, "token123");
+        assert_eq!(tokens.oauth_token_secret(), Some("secret456"));
     }
 
     #[tokio::test]
@@ -858,6 +855,33 @@ mod tests {
         assert_eq!(user.username, "reader@example.com");
         assert_eq!(user.premium, Some(true));
         assert!(user.extra.contains_key("unknown"));
+    }
+
+    #[tokio::test]
+    async fn legacy_token_is_sent_unchanged_to_v2_api() {
+        let credentials = crate::persistence::token::parse_credentials(
+            r#"{"oauth_token":"legacy-token","oauth_token_secret":"legacy-secret"}"#,
+        )
+        .unwrap();
+        let mut server = Server::new_async().await;
+        let mock = server
+            .mock("GET", "/me")
+            .match_header("authorization", "Bearer legacy-token")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"id":42,"username":"reader@example.com"}"#)
+            .create_async()
+            .await;
+
+        let client = InstapaperClient::with_base_url(server.url());
+        let user = client
+            .get_current_user(credentials.access_token())
+            .await
+            .unwrap();
+
+        mock.assert_async().await;
+        assert_eq!(user.id, 42);
+        assert_eq!(user.username, "reader@example.com");
     }
 
     #[test]

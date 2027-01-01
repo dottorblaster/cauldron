@@ -22,7 +22,7 @@ use crate::modals::login::{LoginDialog, LoginOutput};
 use crate::network::instapaper;
 use crate::oauth;
 use crate::persistence::articles::{self, PersistedArticle};
-use crate::persistence::token::{self, TokenPair};
+use crate::persistence::token::{self, Credentials};
 use article_scraper::{FtrConfigEntry, FullTextParser, Readability};
 use auth_protocol::RedeemAuthResponse;
 use std::collections::HashSet;
@@ -30,7 +30,7 @@ use url::Url;
 
 pub(super) struct App {
     loading: bool,
-    tokens: Option<TokenPair>,
+    tokens: Option<Credentials>,
     username: String,
     article_html: Option<String>,
     article_title: Option<String>,
@@ -57,7 +57,7 @@ pub(super) struct App {
 pub(super) enum AppMsg {
     Quit,
     StartLogin,
-    LoginCompleted(TokenPair, String),
+    LoginCompleted(Credentials, String),
     LoginCancelled,
     Logout,
     ArticleSelected(String, String, String, String, f64, Vec<String>),
@@ -285,12 +285,33 @@ impl Component for App {
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
-        let tokens = match token::read_tokens() {
-            Ok(t) => Some(t),
-            Err(_) => None,
+        let mut startup_error = None;
+        let tokens = match token::load_credentials() {
+            Ok(Some(credentials)) => {
+                if let Err(error) = token::migrate_legacy_credentials() {
+                    startup_error = Some(format!(
+                        "{}: {}",
+                        gettext("Could not migrate saved credentials"),
+                        error
+                    ));
+                }
+                Some(credentials)
+            }
+            Ok(None) => None,
+            Err(error) => {
+                startup_error = Some(format!(
+                    "{}: {}",
+                    gettext("Could not read saved credentials"),
+                    error
+                ));
+                None
+            }
         };
 
-        let username = String::new();
+        let username = tokens
+            .as_ref()
+            .and_then(|credentials| credentials.username().map(str::to_string))
+            .unwrap_or_default();
 
         let sidebar_section = adw::SidebarSection::new();
         let sidebar = adw::Sidebar::new();
@@ -406,6 +427,11 @@ impl Component for App {
 
         widgets.load_window_size();
 
+        if let Some(error) = startup_error {
+            let toast = adw::Toast::builder().title(&error).timeout(8).build();
+            model.toaster.add_toast(toast);
+        }
+
         ComponentParts { model, widgets }
     }
 
@@ -460,38 +486,59 @@ impl Component for App {
 
                 self.login_dialog = Some(login_dialog);
             }
-            AppMsg::LoginCompleted(tokens, username) => {
-                let _ = token::save_tokens(&tokens);
-                self.tokens = Some(tokens);
-                self.username = username;
-                self.login_dialog = None;
-                sender.input(AppMsg::RefreshArticles);
+            AppMsg::LoginCompleted(credentials, username) => {
+                match token::save_credentials(&credentials) {
+                    Ok(()) => {
+                        self.tokens = Some(credentials);
+                        self.username = username;
+                        self.login_dialog = None;
+                        sender.input(AppMsg::RefreshArticles);
+                    }
+                    Err(error) => {
+                        self.login_dialog = None;
+                        let message =
+                            format!("{}: {}", gettext("Could not save credentials"), error);
+                        let toast = adw::Toast::builder().title(&message).timeout(8).build();
+                        self.toaster.add_toast(toast);
+                    }
+                }
             }
             AppMsg::LoginCancelled => {
                 self.pending_login = None;
                 self.login_dialog = None;
             }
-            AppMsg::Logout => {
-                self.pending_login = None;
-                let _ = token::clear_tokens();
-                let _ = articles::clear_articles();
-                self.tokens = None;
-                self.username = String::new();
-                self.sidebar_section.remove_all();
-                self.visible_articles.clear();
-                self.selected_item_id = None;
-                self.sidebar.set_selected(gtk::INVALID_LIST_POSITION);
-                self.article_html = None;
-                self.article_uri = None;
-                self.article_item_id = None;
-                self.all_articles.clear();
-                self.search_query.clear();
-                self.search_mode = false;
-                self.selected_tag = None;
-                self.available_tags.clear();
-                self.tag_model
-                    .splice(0, self.tag_model.n_items(), &[&gettext("All")]);
-            }
+            AppMsg::Logout => match token::clear_credentials() {
+                Ok(()) => {
+                    self.pending_login = None;
+                    if let Err(error) = articles::clear_articles() {
+                        let message =
+                            format!("{}: {}", gettext("Could not clear cached articles"), error);
+                        let toast = adw::Toast::builder().title(&message).timeout(8).build();
+                        self.toaster.add_toast(toast);
+                    }
+                    self.tokens = None;
+                    self.username = String::new();
+                    self.sidebar_section.remove_all();
+                    self.visible_articles.clear();
+                    self.selected_item_id = None;
+                    self.sidebar.set_selected(gtk::INVALID_LIST_POSITION);
+                    self.article_html = None;
+                    self.article_uri = None;
+                    self.article_item_id = None;
+                    self.all_articles.clear();
+                    self.search_query.clear();
+                    self.search_mode = false;
+                    self.selected_tag = None;
+                    self.available_tags.clear();
+                    self.tag_model
+                        .splice(0, self.tag_model.n_items(), &[&gettext("All")]);
+                }
+                Err(error) => {
+                    let message = format!("{}: {}", gettext("Could not clear credentials"), error);
+                    let toast = adw::Toast::builder().title(&message).timeout(8).build();
+                    self.toaster.add_toast(toast);
+                }
+            },
             AppMsg::RefreshArticles => {
                 if let Some(tokens) = self.tokens.clone() {
                     self.loading = true;
@@ -908,6 +955,22 @@ mod tests {
             time: 0.0,
             tags,
         }
+    }
+
+    #[test]
+    fn debug_redacts_credentials_in_relm4_messages() {
+        let credentials = Credentials::new("secret-token")
+            .with_account_identity(1, "reader")
+            .with_legacy_secret("secret-secret");
+        let message = AppMsg::LoginCompleted(credentials.clone(), "reader".to_string());
+        let output = format!("{message:?}");
+        assert!(!output.contains("secret-token"));
+        assert!(!output.contains("secret-secret"));
+
+        let output = LoginOutput::LoggedIn(credentials, "reader".to_string());
+        let output = format!("{output:?}");
+        assert!(!output.contains("secret-token"));
+        assert!(!output.contains("secret-secret"));
     }
 
     #[gtk::test]

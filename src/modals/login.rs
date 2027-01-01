@@ -10,7 +10,7 @@ use relm4::{
 use gettextrs::gettext;
 
 use crate::network::instapaper;
-use crate::persistence::token::TokenPair;
+use crate::persistence::token::Credentials;
 
 pub struct LoginDialog {
     username: String,
@@ -29,13 +29,13 @@ pub enum LoginInput {
 
 #[derive(Debug, Clone)]
 pub enum LoginOutput {
-    LoggedIn(TokenPair, String),
+    LoggedIn(Credentials, String),
     Cancelled,
 }
 
 #[derive(Debug)]
 pub enum LoginCommandOutput {
-    LoginSuccess(TokenPair, String),
+    LoginSuccess(Credentials, String),
     LoginFailed(String),
 }
 
@@ -180,11 +180,19 @@ impl Component for LoginDialog {
                     let client = instapaper::client();
 
                     match instapaper::authenticate(&client, &username, &password).await {
-                        Ok(tokens) => {
+                        Ok(credentials) => {
                             let api = instapaper::InstapaperClient::new();
-                            match api.get_current_user(&tokens.oauth_token).await {
-                                Ok(user) => LoginCommandOutput::LoginSuccess(tokens, user.username),
-                                Err(_) => LoginCommandOutput::LoginSuccess(tokens, username),
+                            match api.get_current_user(credentials.access_token()).await {
+                                Ok(user) => {
+                                    let username = user.username.clone();
+                                    let credentials =
+                                        credentials.with_account_identity(user.id, user.username);
+                                    LoginCommandOutput::LoginSuccess(credentials, username)
+                                }
+                                Err(_) => {
+                                    let credentials = credentials.with_username(username.clone());
+                                    LoginCommandOutput::LoginSuccess(credentials, username)
+                                }
                             }
                         }
                         Err(instapaper::TokenError::InvalidCredentials) => {

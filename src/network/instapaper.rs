@@ -2,7 +2,7 @@ use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYP
 use reqwest::{Client, Method, Response, StatusCode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use crate::config::{CONSUMER_KEY, CONSUMER_SECRET};
@@ -11,6 +11,7 @@ use crate::persistence::token::Credentials;
 const BASE_URL: &str = "https://www.instapaper.com";
 pub const API_BASE_URL: &str = "https://www.instapaper.com/api/2";
 const REQUEST_TIMEOUT_SECONDS: u64 = 15;
+const BOOKMARKS_PAGE_SIZE: usize = 500;
 
 #[derive(Debug)]
 pub enum InstapaperError {
@@ -641,11 +642,7 @@ async fn get_bookmarks_at(
     base_url: &str,
     tokens: &Credentials,
 ) -> Result<Vec<InstapaperBookmark>, InstapaperError> {
-    let url = format!(
-        "{}/api/2/bookmarks?limit=500",
-        base_url.trim_end_matches('/')
-    );
-
+    let base_url = base_url.trim_end_matches('/');
     let mut authorization = HeaderValue::from_str(&format!("Bearer {}", tokens.access_token()))
         .map_err(|_| InstapaperError::Authentication {
             status: 401,
@@ -653,9 +650,39 @@ async fn get_bookmarks_at(
         })?;
     authorization.set_sensitive(true);
 
+    let mut bookmarks = Vec::new();
+    let mut seen_ids = HashSet::new();
+    let mut offset = 0usize;
+    let mut received = BOOKMARKS_PAGE_SIZE;
+
+    while received == BOOKMARKS_PAGE_SIZE {
+        let page = fetch_bookmark_page(client, base_url, &authorization, offset).await?;
+        received = page.bookmarks.len();
+        bookmarks.extend(
+            page.bookmarks
+                .into_iter()
+                .filter(|bookmark| seen_ids.insert(bookmark.id)),
+        );
+        offset += received;
+    }
+
+    Ok(bookmarks)
+}
+
+async fn fetch_bookmark_page(
+    client: &Client,
+    base_url: &str,
+    authorization: &HeaderValue,
+    offset: usize,
+) -> Result<InstapaperBookmarkPage, InstapaperError> {
+    let url = format!(
+        "{}/api/2/bookmarks?section=home&limit={}&offset={}",
+        base_url, BOOKMARKS_PAGE_SIZE, offset
+    );
+
     let response = client
         .get(&url)
-        .header(AUTHORIZATION, authorization)
+        .header(AUTHORIZATION, authorization.clone())
         .header(ACCEPT, "application/json")
         .send()
         .await?;
@@ -665,10 +692,8 @@ async fn get_bookmarks_at(
     }
 
     let body = response.text().await.map_err(InstapaperError::Transport)?;
-    let page: InstapaperBookmarkPage = serde_json::from_str(&body)
-        .map_err(|error| InstapaperError::MalformedResponse(error.to_string()))?;
-
-    Ok(page.bookmarks)
+    serde_json::from_str(&body)
+        .map_err(|error| InstapaperError::MalformedResponse(error.to_string()))
 }
 
 pub async fn archive_bookmark(
@@ -825,6 +850,21 @@ mod tests {
 
     fn create_test_tokens() -> Credentials {
         Credentials::new("test_token").with_legacy_secret("test_secret")
+    }
+
+    fn bookmark_json(id: i64) -> String {
+        format!(
+            r#"{{"id":{id},"title":"Article {id}","url":"https://example.com/{id}","time":{id}}}"#
+        )
+    }
+
+    fn page_body(ids: &[i64], total: i64) -> String {
+        let bookmarks = ids
+            .iter()
+            .map(|id| bookmark_json(*id))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(r#"{{"bookmarks":[{bookmarks}],"total":{total}}}"#)
     }
 
     #[tokio::test]
@@ -1313,7 +1353,7 @@ mod tests {
     async fn test_get_bookmarks_success() {
         let mut server = Server::new_async().await;
         let mock = server
-            .mock("GET", "/api/2/bookmarks?limit=500")
+            .mock("GET", "/api/2/bookmarks?section=home&limit=500&offset=0")
             .match_header("authorization", "Bearer test_token")
             .match_header("accept", "application/json")
             .with_status(200)
@@ -1369,7 +1409,7 @@ mod tests {
     async fn test_get_bookmarks_accepts_null_fields_unknown_category_and_unicode() {
         let mut server = Server::new_async().await;
         let mock = server
-            .mock("GET", "/api/2/bookmarks?limit=500")
+            .mock("GET", "/api/2/bookmarks?section=home&limit=500&offset=0")
             .with_status(200)
             .with_header("content-type", "application/json")
             .with_body(
@@ -1431,7 +1471,7 @@ mod tests {
     async fn test_get_bookmarks_unauthorized() {
         let mut server = Server::new_async().await;
         let mock = server
-            .mock("GET", "/api/2/bookmarks?limit=500")
+            .mock("GET", "/api/2/bookmarks?section=home&limit=500&offset=0")
             .with_status(401)
             .with_header("content-type", "application/json")
             .with_body(r#"{"error":{"code":401,"message":"Unauthorized"}}"#)
@@ -1453,7 +1493,7 @@ mod tests {
     async fn test_get_bookmarks_rejects_malformed_page() {
         let mut server = Server::new_async().await;
         let mock = server
-            .mock("GET", "/api/2/bookmarks?limit=500")
+            .mock("GET", "/api/2/bookmarks?section=home&limit=500&offset=0")
             .with_status(200)
             .with_header("content-type", "application/json")
             .with_body(r#"{"bookmarks":[{"title":"Missing id"}]}"#)
@@ -1465,6 +1505,271 @@ mod tests {
         let result = get_bookmarks_at(&client, &server.url(), &tokens).await;
 
         mock.assert_async().await;
+        assert!(matches!(result, Err(InstapaperError::MalformedResponse(_))));
+    }
+
+    #[tokio::test]
+    async fn get_bookmarks_handles_empty_home_list() {
+        let mut server = Server::new_async().await;
+        let mock = server
+            .mock("GET", "/api/2/bookmarks?section=home&limit=500&offset=0")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(page_body(&[], 0))
+            .create_async()
+            .await;
+
+        let client = client();
+        let tokens = create_test_tokens();
+        let bookmarks = get_bookmarks_at(&client, &server.url(), &tokens)
+            .await
+            .unwrap();
+
+        mock.assert_async().await;
+        assert!(bookmarks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn get_bookmarks_fetches_exact_page_multiple_with_trailing_empty_page() {
+        let mut server = Server::new_async().await;
+        let first: Vec<i64> = (1..=500).collect();
+        let first_mock = server
+            .mock("GET", "/api/2/bookmarks?section=home&limit=500&offset=0")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(page_body(&first, 500))
+            .create_async()
+            .await;
+        let second_mock = server
+            .mock("GET", "/api/2/bookmarks?section=home&limit=500&offset=500")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(page_body(&[], 500))
+            .create_async()
+            .await;
+
+        let client = client();
+        let tokens = create_test_tokens();
+        let bookmarks = get_bookmarks_at(&client, &server.url(), &tokens)
+            .await
+            .unwrap();
+
+        first_mock.assert_async().await;
+        second_mock.assert_async().await;
+        let ids: Vec<i64> = bookmarks.iter().map(|bookmark| bookmark.id).collect();
+        assert_eq!(ids, first);
+    }
+
+    #[tokio::test]
+    async fn get_bookmarks_fetches_501_bookmarks() {
+        let mut server = Server::new_async().await;
+        let first: Vec<i64> = (1..=500).collect();
+        let first_mock = server
+            .mock("GET", "/api/2/bookmarks?section=home&limit=500&offset=0")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(page_body(&first, 501))
+            .create_async()
+            .await;
+        let second_mock = server
+            .mock("GET", "/api/2/bookmarks?section=home&limit=500&offset=500")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(page_body(&[501], 501))
+            .create_async()
+            .await;
+
+        let first_client = client();
+        let tokens = create_test_tokens();
+        let bookmarks = get_bookmarks_at(&first_client, &server.url(), &tokens)
+            .await
+            .unwrap();
+
+        first_mock.assert_async().await;
+        second_mock.assert_async().await;
+        assert_eq!(bookmarks.len(), 501);
+        assert_eq!(bookmarks.last().unwrap().id, 501);
+    }
+
+    #[tokio::test]
+    async fn get_bookmarks_fetches_1000_bookmarks_with_extra_empty_page() {
+        let mut server = Server::new_async().await;
+        let first: Vec<i64> = (1..=500).collect();
+        let second: Vec<i64> = (501..=1000).collect();
+        let first_mock = server
+            .mock("GET", "/api/2/bookmarks?section=home&limit=500&offset=0")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(page_body(&first, 1000))
+            .create_async()
+            .await;
+        let second_mock = server
+            .mock("GET", "/api/2/bookmarks?section=home&limit=500&offset=500")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(page_body(&second, 1000))
+            .create_async()
+            .await;
+        let third_mock = server
+            .mock("GET", "/api/2/bookmarks?section=home&limit=500&offset=1000")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(page_body(&[], 1000))
+            .create_async()
+            .await;
+
+        let client = client();
+        let tokens = create_test_tokens();
+        let bookmarks = get_bookmarks_at(&client, &server.url(), &tokens)
+            .await
+            .unwrap();
+
+        first_mock.assert_async().await;
+        second_mock.assert_async().await;
+        third_mock.assert_async().await;
+        assert_eq!(bookmarks.len(), 1000);
+        assert_eq!(bookmarks.first().unwrap().id, 1);
+        assert_eq!(bookmarks.last().unwrap().id, 1000);
+    }
+
+    #[tokio::test]
+    async fn get_bookmarks_deduplicates_ids_and_advances_by_raw_page_size() {
+        let mut server = Server::new_async().await;
+        let mut first: Vec<i64> = (1..=499).collect();
+        first.push(499);
+        let first_mock = server
+            .mock("GET", "/api/2/bookmarks?section=home&limit=500&offset=0")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(page_body(&first, 500))
+            .create_async()
+            .await;
+        let second_mock = server
+            .mock("GET", "/api/2/bookmarks?section=home&limit=500&offset=500")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(page_body(&[499, 500], 500))
+            .create_async()
+            .await;
+
+        let client = client();
+        let tokens = create_test_tokens();
+        let bookmarks = get_bookmarks_at(&client, &server.url(), &tokens)
+            .await
+            .unwrap();
+
+        first_mock.assert_async().await;
+        second_mock.assert_async().await;
+        let ids: Vec<i64> = bookmarks.iter().map(|bookmark| bookmark.id).collect();
+        assert_eq!(ids.len(), 500);
+        assert_eq!(ids.iter().filter(|id| **id == 499).count(), 1);
+        assert!(ids.contains(&500));
+    }
+
+    #[tokio::test]
+    async fn get_bookmarks_ignores_informational_totals_for_pagination() {
+        let mut server = Server::new_async().await;
+        let first: Vec<i64> = (1..=500).collect();
+        let first_mock = server
+            .mock("GET", "/api/2/bookmarks?section=home&limit=500&offset=0")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(page_body(&first, 1))
+            .create_async()
+            .await;
+        let second_mock = server
+            .mock("GET", "/api/2/bookmarks?section=home&limit=500&offset=500")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(page_body(&[501], 1))
+            .create_async()
+            .await;
+
+        let first_client = client();
+        let tokens = create_test_tokens();
+        let bookmarks = get_bookmarks_at(&first_client, &server.url(), &tokens)
+            .await
+            .unwrap();
+
+        first_mock.assert_async().await;
+        second_mock.assert_async().await;
+        assert_eq!(bookmarks.len(), 501);
+
+        let mut server = Server::new_async().await;
+        let mock = server
+            .mock("GET", "/api/2/bookmarks?section=home&limit=500&offset=0")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(page_body(&[1], 9999))
+            .create_async()
+            .await;
+
+        let second_client = client();
+        let tokens = create_test_tokens();
+        let bookmarks = get_bookmarks_at(&second_client, &server.url(), &tokens)
+            .await
+            .unwrap();
+
+        mock.assert_async().await;
+        assert_eq!(bookmarks.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn get_bookmarks_fails_when_later_page_returns_error() {
+        let mut server = Server::new_async().await;
+        let first: Vec<i64> = (1..=500).collect();
+        let first_mock = server
+            .mock("GET", "/api/2/bookmarks?section=home&limit=500&offset=0")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(page_body(&first, 501))
+            .create_async()
+            .await;
+        let second_mock = server
+            .mock("GET", "/api/2/bookmarks?section=home&limit=500&offset=500")
+            .with_status(500)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"error":{"code":500,"message":"Server error"}}"#)
+            .create_async()
+            .await;
+
+        let client = client();
+        let tokens = create_test_tokens();
+        let result = get_bookmarks_at(&client, &server.url(), &tokens).await;
+
+        first_mock.assert_async().await;
+        second_mock.assert_async().await;
+        assert!(matches!(
+            result,
+            Err(InstapaperError::Server { status: 500, .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn get_bookmarks_fails_when_later_page_is_invalid_json() {
+        let mut server = Server::new_async().await;
+        let first: Vec<i64> = (1..=500).collect();
+        let first_mock = server
+            .mock("GET", "/api/2/bookmarks?section=home&limit=500&offset=0")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(page_body(&first, 501))
+            .create_async()
+            .await;
+        let second_mock = server
+            .mock("GET", "/api/2/bookmarks?section=home&limit=500&offset=500")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body("{invalid json")
+            .create_async()
+            .await;
+
+        let client = client();
+        let tokens = create_test_tokens();
+        let result = get_bookmarks_at(&client, &server.url(), &tokens).await;
+
+        first_mock.assert_async().await;
+        second_mock.assert_async().await;
         assert!(matches!(result, Err(InstapaperError::MalformedResponse(_))));
     }
 

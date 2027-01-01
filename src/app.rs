@@ -1066,6 +1066,22 @@ impl Component for App {
                 self.library_account_id = self.current_account_id();
 
                 self.all_articles = entries;
+                if let Some(selected_item_id) = self.selected_item_id.clone() {
+                    if !self
+                        .all_articles
+                        .iter()
+                        .any(|article| article.item_id == selected_item_id)
+                    {
+                        self.selected_item_id = None;
+                        if self.article_item_id.as_deref() == Some(selected_item_id.as_str()) {
+                            self.article_html = None;
+                            self.article_title = None;
+                            self.article_uri = None;
+                            self.article_item_id = None;
+                            self.tracker.invalidate_reader();
+                        }
+                    }
+                }
                 self.rebuild_available_tags();
                 self.rebuild_article_list();
 

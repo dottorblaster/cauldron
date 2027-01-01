@@ -41,7 +41,6 @@ pub(super) struct RequestTracker {
     latest_refresh: Option<RequestId>,
     reader: Option<RequestId>,
     active_mutations: Vec<RequestId>,
-    refresh_deferred: bool,
 }
 
 impl Default for RequestTracker {
@@ -52,7 +51,6 @@ impl Default for RequestTracker {
             latest_refresh: None,
             reader: None,
             active_mutations: Vec::new(),
-            refresh_deferred: false,
         }
     }
 }
@@ -63,7 +61,6 @@ impl RequestTracker {
         self.latest_refresh = None;
         self.reader = None;
         self.active_mutations.clear();
-        self.refresh_deferred = false;
         self.session
     }
 
@@ -78,7 +75,6 @@ impl RequestTracker {
 
     pub(super) fn start_refresh(&mut self) -> Option<RequestId> {
         if !self.active_mutations.is_empty() {
-            self.refresh_deferred = true;
             return None;
         }
         let request = self.next_request();
@@ -108,25 +104,15 @@ impl RequestTracker {
         Some(request)
     }
 
-    pub(super) fn finish_mutation(
-        &mut self,
-        session: SessionId,
-        request: RequestId,
-        success: bool,
-    ) -> Option<bool> {
+    pub(super) fn finish_mutation(&mut self, session: SessionId, request: RequestId) -> bool {
         if session != self.session {
-            return None;
+            return false;
         }
-        let position = self.active_mutations.iter().position(|id| *id == request)?;
+        let Some(position) = self.active_mutations.iter().position(|id| *id == request) else {
+            return false;
+        };
         self.active_mutations.remove(position);
-        if success {
-            self.refresh_deferred = true;
-        }
-        if self.active_mutations.is_empty() {
-            Some(std::mem::take(&mut self.refresh_deferred))
-        } else {
-            Some(false)
-        }
+        true
     }
 
     pub(super) fn start_reader(&mut self, session: SessionId) -> Option<RequestId> {
@@ -200,13 +186,6 @@ where
         ));
     }
     errors
-}
-
-fn append_startup_error(existing: Option<String>, message: String) -> Option<String> {
-    Some(match existing {
-        Some(existing) => format!("{existing}\n{message}"),
-        None => message,
-    })
 }
 
 pub(super) struct App {
@@ -305,11 +284,6 @@ pub(super) enum CommandMsg {
         request_id: RequestId,
         item_id: String,
         result: Result<(), InstapaperError>,
-    },
-    OpenUrl {
-        session: SessionId,
-        request_id: RequestId,
-        url: String,
     },
     BookmarkAddCompleted {
         session: SessionId,
@@ -576,28 +550,17 @@ impl Component for App {
         let cached_articles = match (tokens.as_ref(), articles::read_library()) {
             (_, Err(error)) => {
                 let message = format!("{}: {}", gettext("Could not read cached articles"), error);
-                startup_error = append_startup_error(startup_error, message);
+                startup_error = Some(match startup_error {
+                    Some(existing) => format!("{existing}\n{message}"),
+                    None => message,
+                });
                 allow_cache_save = false;
                 Vec::new()
             }
             (Some(credentials), Ok(Some(library)))
                 if library.compatible_with_account(credentials.account_id()) =>
             {
-                let bound_account_id = library.bound_account_id(credentials.account_id());
-                if library.account_id.is_none() {
-                    if let Some(account_id) = bound_account_id {
-                        let bound_library = PersistedLibrary {
-                            account_id: Some(account_id),
-                            articles: library.articles.clone(),
-                        };
-                        if let Err(error) = articles::save_library(&bound_library) {
-                            let message =
-                                format!("{}: {}", gettext("Could not save cached articles"), error);
-                            startup_error = append_startup_error(startup_error, message);
-                        }
-                    }
-                }
-                library_account_id = bound_account_id;
+                library_account_id = library.bound_account_id(credentials.account_id());
                 library.articles
             }
             (Some(_), Ok(Some(_))) => {
@@ -939,15 +902,7 @@ impl Component for App {
             }
             AppMsg::OpenArticle => {
                 if let Some(Some(uri)) = self.article_uri.clone() {
-                    let session = self.session_id;
-                    let request_id = self.tracker.next_request();
-                    sender.oneshot_command(async move {
-                        CommandMsg::OpenUrl {
-                            session,
-                            request_id,
-                            url: uri,
-                        }
-                    });
+                    open::that(uri).expect("Could not open the browser");
                 }
             }
             AppMsg::ShowAddBookmarkDialog => {
@@ -1156,69 +1111,58 @@ impl Component for App {
                 item_id,
                 result,
             } => {
-                let success = result.is_ok();
-                let Some(should_refresh) =
-                    self.tracker.finish_mutation(session, request_id, success)
-                else {
+                if !self.tracker.finish_mutation(session, request_id) {
                     return;
-                };
-                if success {
-                    self.all_articles.retain(|a| a.item_id != item_id);
-                    if self.article_item_id.as_deref() == Some(item_id.as_str()) {
-                        self.article_html = None;
-                        self.article_title = None;
-                        self.article_uri = None;
-                        self.article_item_id = None;
-                        self.tracker.invalidate_reader();
+                }
+                match result {
+                    Ok(()) => {
+                        self.all_articles.retain(|a| a.item_id != item_id);
+                        if self.article_item_id.as_deref() == Some(item_id.as_str()) {
+                            self.article_html = None;
+                            self.article_title = None;
+                            self.article_uri = None;
+                            self.article_item_id = None;
+                            self.tracker.invalidate_reader();
+                        }
+                        if self.selected_item_id.as_deref() == Some(item_id.as_str()) {
+                            self.selected_item_id = None;
+                            self.sidebar.set_selected(gtk::INVALID_LIST_POSITION);
+                        }
+                        self.rebuild_available_tags();
+                        self.rebuild_article_list();
+                        if let Err(error) = self.persist_articles_cache() {
+                            self.show_toast(
+                                format!("{}: {}", gettext("Could not save cached articles"), error),
+                                8,
+                            );
+                        }
+                        sender.input(AppMsg::RefreshArticles);
                     }
-                    if self.selected_item_id.as_deref() == Some(item_id.as_str()) {
-                        self.selected_item_id = None;
-                        self.sidebar.set_selected(gtk::INVALID_LIST_POSITION);
-                    }
-                    self.rebuild_available_tags();
-                    self.rebuild_article_list();
-                    if let Err(error) = self.persist_articles_cache() {
-                        self.show_toast(
-                            format!("{}: {}", gettext("Could not save cached articles"), error),
-                            8,
+                    Err(error) => {
+                        self.handle_api_error(
+                            session,
+                            &gettext("Failed to archive article"),
+                            error,
                         );
                     }
-                } else if let Err(error) = result {
-                    self.handle_api_error(session, &gettext("Failed to archive article"), error);
                 }
-                if should_refresh {
-                    sender.input(AppMsg::RefreshArticles);
-                }
-            }
-            CommandMsg::OpenUrl {
-                session,
-                request_id,
-                url,
-            } => {
-                let _ = request_id;
-                if !self.tracker.is_current(session) {
-                    return;
-                }
-                open::that(url).expect("Could not open the browser");
             }
             CommandMsg::BookmarkAddCompleted {
                 session,
                 request_id,
                 result,
             } => {
-                let success = result.is_ok();
-                let Some(should_refresh) =
-                    self.tracker.finish_mutation(session, request_id, success)
-                else {
+                if !self.tracker.finish_mutation(session, request_id) {
                     return;
-                };
-                if success {
-                    self.show_toast(gettext("Bookmark added successfully"), 3);
-                } else if let Err(error) = result {
-                    self.handle_api_error(session, &gettext("Failed to add bookmark"), error);
                 }
-                if should_refresh {
-                    sender.input(AppMsg::RefreshArticles);
+                match result {
+                    Ok(()) => {
+                        self.show_toast(gettext("Bookmark added successfully"), 3);
+                        sender.input(AppMsg::RefreshArticles);
+                    }
+                    Err(error) => {
+                        self.handle_api_error(session, &gettext("Failed to add bookmark"), error);
+                    }
                 }
             }
             CommandMsg::OAuthCompleted {
@@ -1423,10 +1367,6 @@ impl App {
         match api_error_disposition(&error) {
             ApiErrorDisposition::Reconnect => {
                 self.reconnect_required = true;
-                self.show_toast(
-                    gettext("Your session has expired. Reconnect to continue."),
-                    6,
-                );
             }
             ApiErrorDisposition::Report => {
                 self.show_toast(format!("{}: {}", context, error), 5);
@@ -1825,7 +1765,7 @@ mod tests {
     }
 
     #[test]
-    fn mutations_invalidate_refreshes_and_defer_new_ones() {
+    fn mutations_invalidate_and_block_refreshes_until_finished() {
         let mut tracker = RequestTracker::default();
         let session = tracker.new_session();
         let refresh_before_archive = tracker.start_refresh().unwrap();
@@ -1833,42 +1773,24 @@ mod tests {
 
         assert!(!tracker.complete_refresh(session, refresh_before_archive));
         assert_eq!(tracker.start_refresh(), None);
+        assert!(tracker.finish_mutation(session, mutation));
 
-        assert_eq!(tracker.finish_mutation(session, mutation, true), Some(true));
         let follow_up = tracker.start_refresh().unwrap();
         assert!(tracker.complete_refresh(session, follow_up));
     }
 
     #[test]
-    fn failed_mutation_does_not_trigger_refresh_unless_deferred() {
-        let mut tracker = RequestTracker::default();
-        let session = tracker.new_session();
-        let mutation = tracker.start_mutation(session).unwrap();
-        assert_eq!(
-            tracker.finish_mutation(session, mutation, false),
-            Some(false)
-        );
-
-        let refresh_before_mutation = tracker.start_refresh().unwrap();
-        let mutation = tracker.start_mutation(session).unwrap();
-        assert!(!tracker.complete_refresh(session, refresh_before_mutation));
-        assert_eq!(tracker.start_refresh(), None);
-        assert_eq!(
-            tracker.finish_mutation(session, mutation, false),
-            Some(true)
-        );
-    }
-
-    #[test]
-    fn overlapping_mutations_refresh_only_after_last_finishes() {
+    fn overlapping_mutations_keep_refreshes_blocked_until_all_finish() {
         let mut tracker = RequestTracker::default();
         let session = tracker.new_session();
         let first = tracker.start_mutation(session).unwrap();
         let second = tracker.start_mutation(session).unwrap();
 
-        assert_eq!(tracker.finish_mutation(session, first, true), Some(false));
-        assert_eq!(tracker.finish_mutation(session, second, true), Some(true));
-        assert_eq!(tracker.finish_mutation(session, second, true), None);
+        assert!(tracker.finish_mutation(session, first));
+        assert_eq!(tracker.start_refresh(), None);
+        assert!(tracker.finish_mutation(session, second));
+        assert!(!tracker.finish_mutation(session, second));
+        assert!(tracker.start_refresh().is_some());
     }
 
     #[test]
@@ -1878,7 +1800,7 @@ mod tests {
         let mutation = tracker.start_mutation(old_session).unwrap();
         let new_session = tracker.new_session();
 
-        assert_eq!(tracker.finish_mutation(old_session, mutation, true), None);
+        assert!(!tracker.finish_mutation(old_session, mutation));
         assert!(tracker.is_current(new_session));
     }
 

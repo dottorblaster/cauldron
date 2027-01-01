@@ -9,4 +9,5 @@ src/app.rs
 src/modals/login.rs
 src/modals/add_bookmark.rs
 src/modals/about.rs
+src/article/mod.rs
 src/article/renderer.rs

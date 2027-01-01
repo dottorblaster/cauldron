@@ -1,5 +1,6 @@
 pub mod renderer;
 
+use gettextrs::gettext;
 use relm4::adw;
 use relm4::gtk;
 
@@ -12,7 +13,7 @@ pub use renderer::{ArticleRenderer, ArticleRendererInput};
 #[derive(Debug, Clone)]
 pub struct Article {
     pub title: String,
-    pub uri: String,
+    pub uri: Option<String>,
     pub item_id: String,
     pub description: String,
     pub time: f64,
@@ -168,21 +169,26 @@ pub fn publisher_client() -> reqwest::Client {
 pub fn parse_instapaper_response(bookmarks: Vec<InstapaperBookmark>) -> Vec<Article> {
     let mut parsed_articles: Vec<Article> = bookmarks
         .iter()
-        .map(|bookmark| Article {
-            item_id: bookmark.bookmark_id.to_string(),
-            title: if bookmark.title.is_empty() {
-                bookmark.url.clone()
-            } else {
-                bookmark.title.clone()
-            },
-            uri: bookmark.url.clone(),
-            description: bookmark.description.clone(),
-            time: bookmark.time,
-            tags: bookmark.tags.iter().map(|t| t.name.clone()).collect(),
+        .map(|bookmark| {
+            let uri = bookmark.url.clone().filter(|url| !url.trim().is_empty());
+            let title = bookmark
+                .title
+                .clone()
+                .filter(|title| !title.trim().is_empty())
+                .or_else(|| uri.clone())
+                .unwrap_or_else(|| gettext("Untitled"));
+
+            Article {
+                item_id: bookmark.id.to_string(),
+                title,
+                uri,
+                description: bookmark.description.clone().unwrap_or_default(),
+                time: bookmark.time as f64,
+                tags: bookmark.tags.iter().map(|tag| tag.name.clone()).collect(),
+            }
         })
         .collect();
 
-    // Sort by bookmark_id descending (newest first)
     parsed_articles
         .sort_by_key(|element| std::cmp::Reverse(element.item_id.parse::<i64>().unwrap_or(0)));
 
@@ -199,7 +205,7 @@ mod tests {
     fn make_article(title: &str, id: &str, tags: Vec<String>) -> Article {
         Article {
             title: title.to_string(),
-            uri: format!("https://example.com/{}", id),
+            uri: Some(format!("https://example.com/{}", id)),
             item_id: id.to_string(),
             description: format!("About {}", title),
             time: 1234567890.0,
@@ -207,25 +213,41 @@ mod tests {
         }
     }
 
+    fn make_bookmark(id: i64, title: Option<&str>, url: Option<&str>) -> InstapaperBookmark {
+        InstapaperBookmark {
+            id,
+            url: url.map(str::to_owned),
+            title: title.map(str::to_owned),
+            description: Some("A sample description".to_owned()),
+            image: None,
+            progress: None,
+            liked: false,
+            archived: false,
+            time: 1234567890,
+            pubtime: None,
+            author: None,
+            folder_id: None,
+            tags: vec![],
+            private_source: None,
+            category: 0,
+            extra: HashMap::new(),
+        }
+    }
+
     #[test]
     fn test_parse_instapaper_response() {
-        let bookmarks = vec![InstapaperBookmark {
-            description: "A sample description".to_owned(),
-            starred: "false".to_owned(),
-            extra: HashMap::new(),
-            bookmark_id: 12345,
-            title: "Test Article Title".to_owned(),
-            url: "https://example.com/article".to_owned(),
-            progress: 0.0,
-            time: 1234567890.0,
-            hash: "abc123".to_owned(),
-            tags: vec![],
-        }];
+        let articles = parse_instapaper_response(vec![make_bookmark(
+            12345,
+            Some("Test Article Title"),
+            Some("https://example.com/article"),
+        )]);
 
-        let articles = parse_instapaper_response(bookmarks);
         assert_eq!(articles[0].item_id, "12345");
         assert_eq!(articles[0].title, "Test Article Title");
-        assert_eq!(articles[0].uri, "https://example.com/article");
+        assert_eq!(
+            articles[0].uri.as_deref(),
+            Some("https://example.com/article")
+        );
         assert_eq!(articles[0].description, "A sample description");
         assert_eq!(articles[0].time, 1234567890.0);
         assert!(articles[0].tags.is_empty());
@@ -233,59 +255,86 @@ mod tests {
 
     #[test]
     fn test_parse_instapaper_response_empty_title() {
-        let bookmarks = vec![InstapaperBookmark {
-            description: "A sample description".to_owned(),
-            starred: "false".to_owned(),
-            extra: HashMap::new(),
-            bookmark_id: 12345,
-            title: "".to_owned(),
-            url: "https://example.com/article".to_owned(),
-            progress: 0.0,
-            time: 1234567890.0,
-            hash: "abc123".to_owned(),
-            tags: vec![],
-        }];
+        let articles = parse_instapaper_response(vec![make_bookmark(
+            12345,
+            Some(""),
+            Some("https://example.com/article"),
+        )]);
 
-        let articles = parse_instapaper_response(bookmarks);
-        // When title is empty, should use URL as title
         assert_eq!(articles[0].title, "https://example.com/article");
+    }
+
+    #[test]
+    fn test_parse_instapaper_response_missing_title_and_url() {
+        let mut bookmark = make_bookmark(12345, None, None);
+        bookmark.description = None;
+
+        let articles = parse_instapaper_response(vec![bookmark]);
+
+        assert_eq!(articles[0].title, gettext("Untitled"));
+        assert_eq!(articles[0].uri, None);
+        assert_eq!(articles[0].description, "");
+    }
+
+    #[test]
+    fn test_parse_instapaper_response_null_url_uses_untitled_without_url() {
+        let mut bookmark = make_bookmark(7, None, None);
+        bookmark.title = Some("No URL".to_owned());
+
+        let articles = parse_instapaper_response(vec![bookmark]);
+
+        assert_eq!(articles[0].title, "No URL");
+        assert_eq!(articles[0].uri, None);
     }
 
     #[test]
     fn test_parse_instapaper_response_with_tags() {
         use crate::network::instapaper::InstapaperTag;
 
-        let bookmarks = vec![InstapaperBookmark {
-            description: "".to_owned(),
-            starred: "false".to_owned(),
-            extra: HashMap::new(),
-            bookmark_id: 100,
-            title: "Tagged Article".to_owned(),
-            url: "https://example.com/tagged".to_owned(),
-            progress: 0.0,
-            time: 0.0,
-            hash: "".to_owned(),
-            tags: vec![
-                InstapaperTag {
-                    id: 1,
-                    name: "Rust".to_owned(),
-                },
-                InstapaperTag {
-                    id: 2,
-                    name: "Programming".to_owned(),
-                },
-            ],
-        }];
+        let mut bookmark = make_bookmark(
+            100,
+            Some("Tagged Article"),
+            Some("https://example.com/tagged"),
+        );
+        bookmark.description = None;
+        bookmark.time = 0;
+        bookmark.tags = vec![
+            InstapaperTag {
+                id: 1,
+                name: "Rust".to_owned(),
+            },
+            InstapaperTag {
+                id: 2,
+                name: "Programmazione".to_owned(),
+            },
+        ];
+
+        let articles = parse_instapaper_response(vec![bookmark]);
+        assert_eq!(articles[0].tags, vec!["Rust", "Programmazione"]);
+    }
+
+    #[test]
+    fn test_parse_instapaper_response_orders_by_id_descending() {
+        let bookmarks = vec![
+            make_bookmark(2, Some("Older"), Some("https://example.com/2")),
+            make_bookmark(
+                9007199254740993,
+                Some("Newest"),
+                Some("https://example.com/3"),
+            ),
+            make_bookmark(10, Some("Middle"), Some("https://example.com/1")),
+        ];
 
         let articles = parse_instapaper_response(bookmarks);
-        assert_eq!(articles[0].tags, vec!["Rust", "Programming"]);
+        let ids: Vec<&str> = articles.iter().map(|a| a.item_id.as_str()).collect();
+        assert_eq!(ids, vec!["9007199254740993", "10", "2"]);
     }
 
     #[test]
     fn test_format_date() {
         let unknown = Article {
             title: "Test".to_string(),
-            uri: "https://example.com/1".to_string(),
+            uri: Some("https://example.com/1".to_string()),
             item_id: "1".to_string(),
             description: "".to_string(),
             time: 0.0,
@@ -296,7 +345,7 @@ mod tests {
         let recent_time = chrono::Utc::now().timestamp() as f64;
         let recent = Article {
             title: "Test".to_string(),
-            uri: "https://example.com/1".to_string(),
+            uri: Some("https://example.com/1".to_string()),
             item_id: "1".to_string(),
             description: "".to_string(),
             time: recent_time,
@@ -310,7 +359,7 @@ mod tests {
         // Zero words (empty title and description) -> "< 1 min read"
         let empty = Article {
             title: "".to_owned(),
-            uri: "https://example.com/1".to_owned(),
+            uri: Some("https://example.com/1".to_owned()),
             item_id: "1".to_owned(),
             description: "".to_owned(),
             time: 0.0,
@@ -321,7 +370,7 @@ mod tests {
         // Exactly one word -> "1 min read"
         let one_word = Article {
             title: "Word".to_owned(),
-            uri: "https://example.com/2".to_owned(),
+            uri: Some("https://example.com/2".to_owned()),
             item_id: "2".to_owned(),
             description: "".to_owned(),
             time: 0.0,
@@ -332,7 +381,7 @@ mod tests {
         // ~200 words still rounds to "1 min read"
         let long = Article {
             title: "".to_owned(),
-            uri: "https://example.com/3".to_owned(),
+            uri: Some("https://example.com/3".to_owned()),
             item_id: "3".to_owned(),
             description: "word ".repeat(199),
             time: 0.0,
@@ -352,7 +401,7 @@ mod tests {
 
         let article = Article {
             title: "Test".to_owned(),
-            uri: "https://example.com/1".to_owned(),
+            uri: Some("https://example.com/1".to_owned()),
             item_id: "1".to_owned(),
             description: desc.clone(),
             time: 0.0,
@@ -382,7 +431,7 @@ mod tests {
     fn test_sidebar_subtitle_without_description_only_has_metadata() {
         let article = Article {
             title: "No Description".to_owned(),
-            uri: "https://example.com/1".to_owned(),
+            uri: Some("https://example.com/1".to_owned()),
             item_id: "1".to_owned(),
             description: "".to_owned(),
             time: 0.0,

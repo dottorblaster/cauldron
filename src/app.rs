@@ -14,12 +14,14 @@ use gtk::{gio, glib};
 
 use gettextrs::{gettext, pgettext};
 
-use crate::article::{Article, ArticleRenderer, ArticleRendererInput};
+use crate::article::{
+    article_from_bookmark, sort_articles, Article, ArticleRenderer, ArticleRendererInput,
+};
 use crate::config::{APP_ID, PROFILE};
 use crate::modals::about::AboutDialog;
 use crate::modals::add_bookmark::{AddBookmarkDialog, AddBookmarkOutput};
 use crate::modals::login::{LoginDialog, LoginOutput};
-use crate::network::instapaper::{self, InstapaperError};
+use crate::network::instapaper::{self, InstapaperBookmark, InstapaperError};
 use crate::oauth;
 use crate::persistence::articles::{self, PersistedArticle, PersistedLibrary};
 use crate::persistence::token::{self, Credentials};
@@ -165,6 +167,21 @@ fn api_error_disposition(error: &InstapaperError) -> ApiErrorDisposition {
     }
 }
 
+fn parse_bookmark_id(item_id: &str) -> Option<i64> {
+    item_id.parse::<i64>().ok().filter(|id| *id > 0)
+}
+
+fn upsert_article(articles: &mut Vec<Article>, article: Article) {
+    let item_id = article.item_id.clone();
+    articles.retain(|existing| existing.item_id != item_id);
+    articles.push(article);
+    sort_articles(articles);
+}
+
+fn remove_article(articles: &mut Vec<Article>, item_id: &str) {
+    articles.retain(|article| article.item_id != item_id);
+}
+
 fn clear_persisted_data<F, G>(clear_credentials: F, clear_articles: G) -> Vec<String>
 where
     F: FnOnce() -> anyhow::Result<()>,
@@ -246,8 +263,7 @@ pub(super) enum AppMsg {
     AddBookmarkCompleted {
         session: SessionId,
         request_id: RequestId,
-        url: String,
-        tags: Vec<String>,
+        bookmark: InstapaperBookmark,
     },
     AddBookmarkCancelled {
         session: SessionId,
@@ -283,12 +299,7 @@ pub(super) enum CommandMsg {
         session: SessionId,
         request_id: RequestId,
         item_id: String,
-        result: Result<(), InstapaperError>,
-    },
-    BookmarkAddCompleted {
-        session: SessionId,
-        request_id: RequestId,
-        result: Result<(), InstapaperError>,
+        result: Result<InstapaperBookmark, InstapaperError>,
     },
     OAuthCompleted {
         session: SessionId,
@@ -871,6 +882,17 @@ impl Component for App {
                 if let (Some(tokens), Some(item_id)) =
                     (self.tokens.clone(), self.article_item_id.clone())
                 {
+                    let Some(bookmark_id) = parse_bookmark_id(&item_id) else {
+                        self.show_toast(
+                            format!(
+                                "{}: {}",
+                                gettext("Failed to archive article"),
+                                gettext("Invalid bookmark ID")
+                            ),
+                            5,
+                        );
+                        return;
+                    };
                     let session = self.session_id;
                     let Some(request_id) = self.tracker.start_mutation(session) else {
                         return;
@@ -878,7 +900,6 @@ impl Component for App {
                     self.loading = false;
                     sender.oneshot_command(async move {
                         let client = instapaper::client();
-                        let bookmark_id: i64 = item_id.parse().unwrap_or(0);
                         let result =
                             instapaper::archive_bookmark(&client, &tokens, bookmark_id).await;
                         CommandMsg::ArchiveCompleted {
@@ -916,12 +937,11 @@ impl Component for App {
                     let add_bookmark_dialog = AddBookmarkDialog::builder().launch(tokens).forward(
                         sender.input_sender(),
                         move |output| match output {
-                            AddBookmarkOutput::BookmarkAdded(url, tags) => {
+                            AddBookmarkOutput::BookmarkAdded(bookmark) => {
                                 AppMsg::AddBookmarkCompleted {
                                     session,
                                     request_id,
-                                    url,
-                                    tags,
+                                    bookmark,
                                 }
                             }
                             AddBookmarkOutput::Cancelled => AppMsg::AddBookmarkCancelled {
@@ -936,8 +956,7 @@ impl Component for App {
             AppMsg::AddBookmarkCompleted {
                 session,
                 request_id,
-                url,
-                tags,
+                bookmark,
             } => {
                 if self.add_bookmark_request != Some((session, request_id))
                     || !self.tracker.is_current(session)
@@ -946,23 +965,14 @@ impl Component for App {
                 }
                 self.add_bookmark_request = None;
                 self.add_bookmark_dialog = None;
-                if let Some(tokens) = self.tokens.clone() {
-                    let Some(mutation_id) = self.tracker.start_mutation(session) else {
-                        return;
-                    };
-                    self.loading = false;
-                    sender.oneshot_command(async move {
-                        let client = instapaper::client();
-                        let result = instapaper::add_bookmark(&client, &tokens, &url, &tags)
-                            .await
-                            .map(|_| ());
-                        CommandMsg::BookmarkAddCompleted {
-                            session,
-                            request_id: mutation_id,
-                            result,
-                        }
-                    });
-                }
+                self.loading = false;
+                let Some(mutation_id) = self.tracker.start_mutation(session) else {
+                    return;
+                };
+                self.tracker.finish_mutation(session, mutation_id);
+                self.apply_saved_bookmark(bookmark);
+                self.show_toast(gettext("Bookmark added successfully"), 3);
+                sender.input(AppMsg::RefreshArticles);
             }
             AppMsg::AddBookmarkCancelled {
                 session,
@@ -1131,27 +1141,8 @@ impl Component for App {
                     return;
                 }
                 match result {
-                    Ok(()) => {
-                        self.all_articles.retain(|a| a.item_id != item_id);
-                        if self.article_item_id.as_deref() == Some(item_id.as_str()) {
-                            self.article_html = None;
-                            self.article_title = None;
-                            self.article_uri = None;
-                            self.article_item_id = None;
-                            self.tracker.invalidate_reader();
-                        }
-                        if self.selected_item_id.as_deref() == Some(item_id.as_str()) {
-                            self.selected_item_id = None;
-                            self.sidebar.set_selected(gtk::INVALID_LIST_POSITION);
-                        }
-                        self.rebuild_available_tags();
-                        self.rebuild_article_list();
-                        if let Err(error) = self.persist_articles_cache() {
-                            self.show_toast(
-                                format!("{}: {}", gettext("Could not save cached articles"), error),
-                                8,
-                            );
-                        }
+                    Ok(_) => {
+                        self.apply_archived_bookmark(&item_id);
                         sender.input(AppMsg::RefreshArticles);
                     }
                     Err(error) => {
@@ -1160,24 +1151,6 @@ impl Component for App {
                             &gettext("Failed to archive article"),
                             error,
                         );
-                    }
-                }
-            }
-            CommandMsg::BookmarkAddCompleted {
-                session,
-                request_id,
-                result,
-            } => {
-                if !self.tracker.finish_mutation(session, request_id) {
-                    return;
-                }
-                match result {
-                    Ok(()) => {
-                        self.show_toast(gettext("Bookmark added successfully"), 3);
-                        sender.input(AppMsg::RefreshArticles);
-                    }
-                    Err(error) => {
-                        self.handle_api_error(session, &gettext("Failed to add bookmark"), error);
                     }
                 }
             }
@@ -1374,6 +1347,40 @@ impl App {
             account_id: self.current_account_id(),
             articles: self.persisted_articles(),
         })
+    }
+
+    fn apply_saved_bookmark(&mut self, bookmark: InstapaperBookmark) {
+        upsert_article(&mut self.all_articles, article_from_bookmark(&bookmark));
+        self.rebuild_available_tags();
+        self.rebuild_article_list();
+        self.persist_articles_cache_or_toast();
+    }
+
+    fn apply_archived_bookmark(&mut self, item_id: &str) {
+        remove_article(&mut self.all_articles, item_id);
+        if self.article_item_id.as_deref() == Some(item_id) {
+            self.article_html = None;
+            self.article_title = None;
+            self.article_uri = None;
+            self.article_item_id = None;
+            self.tracker.invalidate_reader();
+        }
+        if self.selected_item_id.as_deref() == Some(item_id) {
+            self.selected_item_id = None;
+            self.sidebar.set_selected(gtk::INVALID_LIST_POSITION);
+        }
+        self.rebuild_available_tags();
+        self.rebuild_article_list();
+        self.persist_articles_cache_or_toast();
+    }
+
+    fn persist_articles_cache_or_toast(&self) {
+        if let Err(error) = self.persist_articles_cache() {
+            self.show_toast(
+                format!("{}: {}", gettext("Could not save cached articles"), error),
+                8,
+            );
+        }
     }
 
     fn handle_api_error(&mut self, session: SessionId, context: &str, error: InstapaperError) {
@@ -1879,6 +1886,65 @@ mod tests {
             api_error_disposition(&InstapaperError::MalformedResponse("bad json".to_string())),
             ApiErrorDisposition::Report
         );
+    }
+
+    #[test]
+    fn parse_bookmark_id_rejects_invalid_local_ids() {
+        assert_eq!(parse_bookmark_id("42"), Some(42));
+        assert_eq!(parse_bookmark_id("0"), None);
+        assert_eq!(parse_bookmark_id("-1"), None);
+        assert_eq!(parse_bookmark_id("not-a-number"), None);
+    }
+
+    #[test]
+    fn re_saving_url_uses_returned_existing_id() {
+        let mut articles = vec![
+            make_article("Existing", "42", vec!["old".to_string()]),
+            make_article("Other", "7", vec![]),
+        ];
+        let bookmark = InstapaperBookmark {
+            id: 42,
+            url: Some("https://example.com/existing".to_string()),
+            title: Some("Existing updated".to_string()),
+            description: Some("Updated description".to_string()),
+            image: None,
+            progress: None,
+            liked: false,
+            archived: false,
+            time: 10,
+            pubtime: None,
+            author: None,
+            folder_id: None,
+            tags: vec![instapaper::InstapaperTag {
+                id: 1,
+                name: "new".to_string(),
+            }],
+            private_source: None,
+            category: 0,
+            extra: Default::default(),
+        };
+
+        upsert_article(&mut articles, article_from_bookmark(&bookmark));
+
+        assert_eq!(articles.len(), 2);
+        assert_eq!(articles[0].item_id, "42");
+        assert_eq!(articles[0].title, "Existing updated");
+        assert_eq!(articles[0].description, "Updated description");
+        assert_eq!(articles[0].tags, vec!["new"]);
+        assert_eq!(articles[1].item_id, "7");
+    }
+
+    #[test]
+    fn archiving_removes_only_the_archived_article() {
+        let mut articles = vec![
+            make_article("Archived", "42", vec![]),
+            make_article("Still selected", "7", vec![]),
+        ];
+
+        remove_article(&mut articles, "42");
+
+        assert_eq!(articles.len(), 1);
+        assert_eq!(articles[0].item_id, "7");
     }
 
     #[test]

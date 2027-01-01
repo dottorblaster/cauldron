@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::config::{OAUTH_BROKER_URL, OAUTH_SCHEME};
-use crate::persistence::token::TokenPair;
+use crate::persistence::token::Credentials;
 
 const CLIENT_TIMEOUT_SECONDS: u64 = 15;
 
@@ -278,11 +278,9 @@ pub async fn redeem(
         .map_err(|_| OAuthError::InvalidResponse)
 }
 
-pub fn tokens_from_response(response: &RedeemAuthResponse) -> TokenPair {
-    TokenPair {
-        oauth_token: response.access_token.clone(),
-        oauth_token_secret: String::new(),
-    }
+pub fn tokens_from_response(response: &RedeemAuthResponse) -> Credentials {
+    Credentials::new(response.access_token.clone())
+        .with_account_identity(response.user.id, response.user.username.clone())
 }
 
 #[cfg(test)]

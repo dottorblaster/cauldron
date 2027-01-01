@@ -10,14 +10,14 @@ use relm4::{
 use gettextrs::gettext;
 
 use crate::network::instapaper;
-use crate::persistence::token::TokenPair;
+use crate::persistence::token::Credentials;
 
 pub struct AddBookmarkDialog {
     url: String,
     tags_input: String,
     error_message: Option<String>,
     is_loading: bool,
-    tokens: TokenPair,
+    tokens: Credentials,
 }
 
 #[derive(Debug)]
@@ -42,7 +42,7 @@ pub enum AddBookmarkCommandOutput {
 
 #[relm4::component(pub)]
 impl Component for AddBookmarkDialog {
-    type Init = TokenPair;
+    type Init = Credentials;
     type Input = AddBookmarkInput;
     type Output = AddBookmarkOutput;
     type CommandOutput = AddBookmarkCommandOutput;
@@ -255,11 +255,8 @@ mod tests {
     use super::*;
     use crate::testing::ComponentTester;
 
-    fn mock_tokens() -> TokenPair {
-        TokenPair {
-            oauth_token: "test_token".to_string(),
-            oauth_token_secret: "test_secret".to_string(),
-        }
+    fn mock_tokens() -> Credentials {
+        Credentials::new("test_token").with_legacy_secret("test_secret")
     }
 
     #[gtk::test]
@@ -273,7 +270,7 @@ mod tests {
         assert_eq!(tester.model().tags_input, "");
         assert_eq!(tester.model().error_message, None);
         assert_eq!(tester.model().is_loading, false);
-        assert_eq!(tester.model().tokens.oauth_token, tokens.oauth_token);
+        assert_eq!(tester.model().tokens.access_token, tokens.access_token);
         assert_eq!(
             tester.model().tokens.oauth_token_secret,
             tokens.oauth_token_secret

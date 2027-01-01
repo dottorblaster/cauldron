@@ -22,6 +22,37 @@ pub struct PersistedArticle {
     pub tags: Vec<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PersistedLibrary {
+    #[serde(default)]
+    pub account_id: Option<i64>,
+    pub articles: Vec<PersistedArticle>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CacheFile {
+    Legacy(Vec<PersistedArticle>),
+    Bound {
+        #[serde(default)]
+        account_id: Option<i64>,
+        articles: Vec<PersistedArticle>,
+    },
+}
+
+impl PersistedLibrary {
+    pub fn compatible_with_account(&self, account_id: Option<i64>) -> bool {
+        match (account_id, self.account_id) {
+            (Some(current), Some(cached)) => current == cached,
+            _ => true,
+        }
+    }
+
+    pub fn bound_account_id(&self, account_id: Option<i64>) -> Option<i64> {
+        account_id.or(self.account_id)
+    }
+}
+
 pub fn articles_path() -> PathBuf {
     let mut path = glib::user_data_dir();
     path.push(APP_ID);
@@ -118,7 +149,16 @@ pub fn save_articles(articles: &[PersistedArticle]) -> Result<()> {
     save_articles_at(&articles_path(), articles)
 }
 
-pub fn read_articles_at(path: &Path) -> Result<Option<Vec<PersistedArticle>>> {
+pub fn save_library_at(path: &Path, library: &PersistedLibrary) -> Result<()> {
+    let json = serde_json::to_vec(library).context("Could not serialize article cache")?;
+    write_atomic(path, &json)
+}
+
+pub fn save_library(library: &PersistedLibrary) -> Result<()> {
+    save_library_at(&articles_path(), library)
+}
+
+pub fn read_library_at(path: &Path) -> Result<Option<PersistedLibrary>> {
     let mut file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -130,22 +170,81 @@ pub fn read_articles_at(path: &Path) -> Result<Option<Vec<PersistedArticle>>> {
     let mut contents = String::new();
     file.read_to_string(&mut contents)
         .with_context(|| format!("Could not read article cache at {}", path.display()))?;
-    let articles: Vec<PersistedArticle> = serde_json::from_str(&contents)
+    let cache: CacheFile = serde_json::from_str(&contents)
         .with_context(|| format!("Could not parse article cache at {}", path.display()))?;
-    Ok(Some(articles))
+    Ok(Some(match cache {
+        CacheFile::Legacy(articles) => PersistedLibrary {
+            account_id: None,
+            articles,
+        },
+        CacheFile::Bound {
+            account_id,
+            articles,
+        } => PersistedLibrary {
+            account_id,
+            articles,
+        },
+    }))
+}
+
+pub fn read_library() -> Result<Option<PersistedLibrary>> {
+    read_library_at(&articles_path())
+}
+
+pub fn read_articles_at(path: &Path) -> Result<Option<Vec<PersistedArticle>>> {
+    Ok(read_library_at(path)?.map(|library| library.articles))
 }
 
 pub fn read_articles() -> Result<Option<Vec<PersistedArticle>>> {
     read_articles_at(&articles_path())
 }
 
-pub fn clear_articles_at(path: &Path) -> Result<()> {
+fn remove_file_if_exists(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error)
             .with_context(|| format!("Could not remove article cache at {}", path.display())),
     }
+}
+
+fn remove_temp_files(path: &Path) -> Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| ARTICLES_FILE.to_string());
+    let prefix = format!(".{}.tmp.", file_name);
+    let entries = match fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "Could not read article cache directory {}",
+                    parent.display()
+                )
+            });
+        }
+    };
+    for entry in entries {
+        let entry = entry.with_context(|| {
+            format!(
+                "Could not read article cache directory {}",
+                parent.display()
+            )
+        })?;
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with(&prefix) {
+            remove_file_if_exists(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+pub fn clear_articles_at(path: &Path) -> Result<()> {
+    remove_file_if_exists(path)?;
+    remove_temp_files(path)
 }
 
 pub fn clear_articles() -> Result<()> {
@@ -358,6 +457,74 @@ mod tests {
                 .to_string_lossy()
                 .contains(".tmp.")));
         }
+    }
+
+    #[test]
+    fn reads_legacy_article_array_as_unbound_library() {
+        let dir = TempDir::new("legacy-library");
+        let path = cache_path(&dir);
+        let articles = vec![PersistedArticle {
+            title: "Legacy".to_string(),
+            uri: None,
+            item_id: "1".to_string(),
+            description: String::new(),
+            time: 0.0,
+            tags: vec![],
+        }];
+        fs::write(&path, serde_json::to_vec(&articles).unwrap()).unwrap();
+
+        let library = read_library_at(&path).unwrap().unwrap();
+        assert_eq!(library.account_id, None);
+        assert_eq!(library.articles, articles);
+        assert!(library.compatible_with_account(Some(42)));
+        assert_eq!(library.bound_account_id(Some(42)), Some(42));
+    }
+
+    #[test]
+    fn roundtrips_account_bound_library() {
+        let dir = TempDir::new("bound-library");
+        let path = cache_path(&dir);
+        let library = PersistedLibrary {
+            account_id: Some(42),
+            articles: vec![PersistedArticle {
+                title: "Bound".to_string(),
+                uri: Some("https://example.com".to_string()),
+                item_id: "2".to_string(),
+                description: "desc".to_string(),
+                time: 1.0,
+                tags: vec!["tag".to_string()],
+            }],
+        };
+
+        save_library_at(&path, &library).unwrap();
+        let loaded = read_library_at(&path).unwrap().unwrap();
+        assert_eq!(loaded, library);
+        assert!(loaded.compatible_with_account(Some(42)));
+        assert!(loaded.compatible_with_account(None));
+        assert!(!loaded.compatible_with_account(Some(7)));
+        assert_eq!(loaded.bound_account_id(None), Some(42));
+        assert_eq!(
+            read_articles_at(&path).unwrap(),
+            Some(library.articles.clone())
+        );
+    }
+
+    #[test]
+    fn clear_articles_removes_temp_files_and_reports_failures() {
+        let dir = TempDir::new("clear-temp");
+        let path = cache_path(&dir);
+        save_articles_at(&path, &[]).unwrap();
+        let temp = dir.path().join(".articles.json.tmp.stale");
+        fs::write(&temp, "stale").unwrap();
+
+        clear_articles_at(&path).unwrap();
+        assert!(!path.exists());
+        assert!(!temp.exists());
+
+        let directory_path = dir.path().join("directory-cache");
+        fs::create_dir(&directory_path).unwrap();
+        let error = clear_articles_at(&directory_path).unwrap_err();
+        assert!(format!("{error:#}").contains(&directory_path.display().to_string()));
     }
 
     #[test]

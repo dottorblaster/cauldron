@@ -18,6 +18,8 @@ pub struct AddBookmarkDialog {
     error_message: Option<String>,
     is_loading: bool,
     tokens: Credentials,
+    #[cfg(test)]
+    api_base_url: Option<String>,
 }
 
 #[derive(Debug)]
@@ -26,17 +28,19 @@ pub enum AddBookmarkInput {
     SetTags(String),
     Submit,
     Cancel,
+    #[cfg(test)]
+    SetApiBaseUrl(String),
 }
 
 #[derive(Debug, Clone)]
 pub enum AddBookmarkOutput {
-    BookmarkAdded(String, Vec<String>),
+    BookmarkAdded(instapaper::InstapaperBookmark),
     Cancelled,
 }
 
 #[derive(Debug)]
 pub enum AddBookmarkCommandOutput {
-    AddSuccess,
+    AddSuccess(instapaper::InstapaperBookmark),
     AddFailed(String),
 }
 
@@ -150,6 +154,8 @@ impl Component for AddBookmarkDialog {
             error_message: None,
             is_loading: false,
             tokens,
+            #[cfg(test)]
+            api_base_url: None,
         };
 
         let widgets = view_output!();
@@ -165,13 +171,26 @@ impl Component for AddBookmarkDialog {
     fn update(&mut self, message: Self::Input, sender: ComponentSender<Self>, root: &Self::Root) {
         match message {
             AddBookmarkInput::SetUrl(url) => {
+                if self.is_loading {
+                    return;
+                }
                 self.url = url;
                 self.error_message = None;
             }
             AddBookmarkInput::SetTags(tags) => {
+                if self.is_loading {
+                    return;
+                }
                 self.tags_input = tags;
             }
+            #[cfg(test)]
+            AddBookmarkInput::SetApiBaseUrl(base_url) => {
+                self.api_base_url = Some(base_url);
+            }
             AddBookmarkInput::Submit => {
+                if self.is_loading {
+                    return;
+                }
                 if self.url.is_empty() {
                     self.error_message = Some(gettext("Please enter a URL"));
                     return;
@@ -189,12 +208,24 @@ impl Component for AddBookmarkDialog {
                 let url = self.url.clone();
                 let tokens = self.tokens.clone();
                 let tags = parse_tags(&self.tags_input);
+                #[cfg(test)]
+                let api_base_url = self.api_base_url.clone();
 
                 sender.oneshot_command(async move {
                     let client = instapaper::client();
+                    #[cfg(test)]
+                    let result = match api_base_url {
+                        Some(base_url) => {
+                            instapaper::add_bookmark_at(&client, &base_url, &tokens, &url, &tags)
+                                .await
+                        }
+                        None => instapaper::add_bookmark(&client, &tokens, &url, &tags).await,
+                    };
+                    #[cfg(not(test))]
+                    let result = instapaper::add_bookmark(&client, &tokens, &url, &tags).await;
 
-                    match instapaper::add_bookmark(&client, &tokens, &url, &tags).await {
-                        Ok(_) => AddBookmarkCommandOutput::AddSuccess,
+                    match result {
+                        Ok(bookmark) => AddBookmarkCommandOutput::AddSuccess(bookmark),
                         Err(instapaper::InstapaperError::Authentication { .. }) => {
                             AddBookmarkCommandOutput::AddFailed(gettext(
                                 "Invalid credentials. Please log in again",
@@ -227,12 +258,10 @@ impl Component for AddBookmarkDialog {
         root: &Self::Root,
     ) {
         match message {
-            AddBookmarkCommandOutput::AddSuccess => {
+            AddBookmarkCommandOutput::AddSuccess(bookmark) => {
                 self.is_loading = false;
-                let url = self.url.clone();
-                let tags = parse_tags(&self.tags_input);
                 root.close();
-                let _ = sender.output(AddBookmarkOutput::BookmarkAdded(url, tags));
+                let _ = sender.output(AddBookmarkOutput::BookmarkAdded(bookmark));
             }
             AddBookmarkCommandOutput::AddFailed(error) => {
                 self.is_loading = false;
@@ -254,9 +283,25 @@ fn parse_tags(input: &str) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::testing::ComponentTester;
+    use mockito::Server;
+    use std::time::{Duration, Instant};
 
     fn mock_tokens() -> Credentials {
         Credentials::new("test_token").with_legacy_secret("test_secret")
+    }
+
+    fn wait_for_output(tester: &ComponentTester<AddBookmarkDialog>) -> AddBookmarkOutput {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            tester.process_events();
+            while let Some(output) = tester.try_recv_output() {
+                if matches!(output, AddBookmarkOutput::BookmarkAdded(_)) {
+                    return output;
+                }
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for output");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[gtk::test]
@@ -335,6 +380,9 @@ mod tests {
     #[gtk::test]
     fn test_submit_with_valid_http_url() {
         let tester = ComponentTester::<AddBookmarkDialog>::launch(mock_tokens());
+        tester.send_input(AddBookmarkInput::SetApiBaseUrl(
+            "http://127.0.0.1:1".to_string(),
+        ));
         tester.send_input(AddBookmarkInput::SetUrl(
             "http://example.com/article".to_string(),
         ));
@@ -349,6 +397,9 @@ mod tests {
     #[gtk::test]
     fn test_submit_with_valid_https_url() {
         let tester = ComponentTester::<AddBookmarkDialog>::launch(mock_tokens());
+        tester.send_input(AddBookmarkInput::SetApiBaseUrl(
+            "http://127.0.0.1:1".to_string(),
+        ));
         tester.send_input(AddBookmarkInput::SetUrl(
             "https://example.com/article".to_string(),
         ));
@@ -420,6 +471,9 @@ mod tests {
         );
 
         // Fix the URL
+        tester.send_input(AddBookmarkInput::SetApiBaseUrl(
+            "http://127.0.0.1:1".to_string(),
+        ));
         tester.send_input(AddBookmarkInput::SetUrl("https://example.com".to_string()));
         tester.process_events();
         assert_eq!(tester.model().error_message, None);
@@ -440,6 +494,96 @@ mod tests {
         assert_eq!(tester.model().tags_input, "rust, programming");
     }
 
+    #[gtk::test]
+    fn test_submit_sends_one_request_with_fixed_input() {
+        let mut server = Server::new();
+        let mock = server
+            .mock("POST", "/api/2/bookmarks")
+            .match_header("authorization", "Bearer test_token")
+            .match_header("content-type", "application/json")
+            .match_body(
+                r#"{"url":"https://example.com/article","tags":[{"name":"rust language"},{"name":"\"quoted\""},{"name":"日本語"}]}"#,
+            )
+            .expect(1)
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                r#"{"id":55,"title":"Saved","url":"https://example.com/article","time":1,"tags":[{"id":1,"name":"rust language"},{"id":2,"name":"\"quoted\""},{"id":3,"name":"日本語"}]}"#,
+            )
+            .create();
+
+        let tester = ComponentTester::<AddBookmarkDialog>::launch(mock_tokens());
+        tester.send_input(AddBookmarkInput::SetApiBaseUrl(server.url()));
+        tester.send_input(AddBookmarkInput::SetUrl(
+            "https://example.com/article".to_string(),
+        ));
+        tester.send_input(AddBookmarkInput::SetTags(
+            "rust language, \"quoted\", 日本語, , ".to_string(),
+        ));
+        tester.send_input(AddBookmarkInput::Submit);
+        tester.send_input(AddBookmarkInput::Submit);
+        tester.send_input(AddBookmarkInput::SetUrl(
+            "https://example.com/changed".to_string(),
+        ));
+        tester.send_input(AddBookmarkInput::SetTags("changed".to_string()));
+
+        let output = wait_for_output(&tester);
+        mock.assert();
+        match output {
+            AddBookmarkOutput::BookmarkAdded(bookmark) => {
+                assert_eq!(bookmark.id, 55);
+                assert_eq!(bookmark.tags.len(), 3);
+            }
+            other => panic!("unexpected output: {other:?}"),
+        }
+        assert_eq!(tester.model().url, "https://example.com/article");
+        assert_eq!(
+            tester.model().tags_input,
+            "rust language, \"quoted\", 日本語, , "
+        );
+    }
+
+    #[gtk::test]
+    fn test_failed_submit_keeps_entered_data() {
+        let mut server = Server::new();
+        let mock = server
+            .mock("POST", "/api/2/bookmarks")
+            .match_body(r#"{"url":"https://example.com/article","tags":[{"name":"rust"}]}"#)
+            .expect(1)
+            .with_status(500)
+            .create();
+
+        let tester = ComponentTester::<AddBookmarkDialog>::launch(mock_tokens());
+        tester.send_input(AddBookmarkInput::SetApiBaseUrl(server.url()));
+        tester.send_input(AddBookmarkInput::SetUrl(
+            "https://example.com/article".to_string(),
+        ));
+        tester.send_input(AddBookmarkInput::SetTags("rust".to_string()));
+        tester.send_input(AddBookmarkInput::Submit);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            tester.process_events();
+            let (loading, error) = {
+                let model = tester.model();
+                (model.is_loading, model.error_message.clone())
+            };
+            if !loading && error.is_some() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for failure");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        mock.assert();
+        let model = tester.model();
+        assert_eq!(model.url, "https://example.com/article");
+        assert_eq!(model.tags_input, "rust");
+        assert_eq!(model.error_message.as_deref().is_some(), true);
+        drop(model);
+        assert!(tester.try_recv_output().is_none());
+    }
+
     #[test]
     fn test_parse_tags() {
         assert_eq!(parse_tags("rust, python, go"), vec!["rust", "python", "go"]);
@@ -448,6 +592,14 @@ mod tests {
     #[test]
     fn test_parse_tags_with_empty_entries() {
         assert_eq!(parse_tags("rust,,, python, "), vec!["rust", "python"]);
+    }
+
+    #[test]
+    fn test_parse_tags_preserves_spaces_quotes_and_unicode() {
+        assert_eq!(
+            parse_tags(" rust language , \"quoted\" , 日本語 , , "),
+            vec!["rust language", "\"quoted\"", "日本語"]
+        );
     }
 
     #[test]

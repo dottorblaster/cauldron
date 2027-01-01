@@ -166,31 +166,33 @@ pub fn publisher_client() -> reqwest::Client {
         .expect("Unable to build publisher client")
 }
 
+pub fn article_from_bookmark(bookmark: &InstapaperBookmark) -> Article {
+    let uri = bookmark.url.clone().filter(|url| !url.trim().is_empty());
+    let title = bookmark
+        .title
+        .clone()
+        .filter(|title| !title.trim().is_empty())
+        .or_else(|| uri.clone())
+        .unwrap_or_else(|| gettext("Untitled"));
+
+    Article {
+        item_id: bookmark.id.to_string(),
+        title,
+        uri,
+        description: bookmark.description.clone().unwrap_or_default(),
+        time: bookmark.time as f64,
+        tags: bookmark.tags.iter().map(|tag| tag.name.clone()).collect(),
+    }
+}
+
+pub fn sort_articles(articles: &mut [Article]) {
+    articles.sort_by_key(|element| std::cmp::Reverse(element.item_id.parse::<i64>().unwrap_or(0)));
+}
+
 pub fn parse_instapaper_response(bookmarks: Vec<InstapaperBookmark>) -> Vec<Article> {
-    let mut parsed_articles: Vec<Article> = bookmarks
-        .iter()
-        .map(|bookmark| {
-            let uri = bookmark.url.clone().filter(|url| !url.trim().is_empty());
-            let title = bookmark
-                .title
-                .clone()
-                .filter(|title| !title.trim().is_empty())
-                .or_else(|| uri.clone())
-                .unwrap_or_else(|| gettext("Untitled"));
+    let mut parsed_articles: Vec<Article> = bookmarks.iter().map(article_from_bookmark).collect();
 
-            Article {
-                item_id: bookmark.id.to_string(),
-                title,
-                uri,
-                description: bookmark.description.clone().unwrap_or_default(),
-                time: bookmark.time as f64,
-                tags: bookmark.tags.iter().map(|tag| tag.name.clone()).collect(),
-            }
-        })
-        .collect();
-
-    parsed_articles
-        .sort_by_key(|element| std::cmp::Reverse(element.item_id.parse::<i64>().unwrap_or(0)));
+    sort_articles(&mut parsed_articles);
 
     parsed_articles
 }

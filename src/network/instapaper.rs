@@ -245,79 +245,6 @@ pub struct InstapaperBookmarkPage {
     pub extra: HashMap<String, serde_json::Value>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
-pub struct InstapaperBookmarkV1 {
-    pub bookmark_id: i64,
-    #[serde(default)]
-    pub title: String,
-    #[serde(default)]
-    pub url: String,
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub progress: f64,
-    #[serde(default)]
-    pub time: f64,
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub hash: String,
-    #[serde(default)]
-    pub description: String,
-    #[serde(default)]
-    pub starred: String,
-    #[serde(default)]
-    pub tags: Vec<InstapaperTag>,
-    #[serde(flatten)]
-    #[allow(dead_code)]
-    pub extra: HashMap<String, serde_json::Value>,
-}
-
-impl From<InstapaperBookmarkV1> for InstapaperBookmark {
-    fn from(bookmark: InstapaperBookmarkV1) -> Self {
-        Self {
-            id: bookmark.bookmark_id,
-            url: (!bookmark.url.is_empty()).then_some(bookmark.url),
-            title: Some(bookmark.title),
-            description: Some(bookmark.description),
-            image: None,
-            progress: None,
-            liked: bookmark.starred == "1" || bookmark.starred == "true",
-            archived: false,
-            time: bookmark.time as i64,
-            pubtime: None,
-            author: None,
-            folder_id: None,
-            tags: bookmark.tags,
-            private_source: None,
-            category: 0,
-            extra: bookmark.extra,
-        }
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "lowercase")]
-pub enum InstapaperResponse {
-    Bookmark(InstapaperBookmarkV1),
-    #[allow(dead_code)]
-    Meta(MetaResponse),
-    Error(ErrorResponse),
-    #[serde(other)]
-    Unknown,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct ErrorResponse {
-    pub error_code: i32,
-    pub message: String,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct MetaResponse {
-    #[serde(flatten)]
-    #[allow(dead_code)]
-    extra: HashMap<String, serde_json::Value>,
-}
-
 #[derive(Debug, Deserialize)]
 struct ApiErrorEnvelope {
     error: ApiErrorBody,
@@ -336,16 +263,21 @@ struct XAuthRequest<'a> {
     x_auth_mode: &'a str,
 }
 
-#[derive(oauth1_request::Request)]
-struct BookmarkArchiveRequest {
-    bookmark_id: i64,
+#[derive(Serialize)]
+struct CreateBookmarkRequest<'a> {
+    url: &'a str,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<TagNameRequest<'a>>,
 }
 
-#[derive(oauth1_request::Request)]
-struct BookmarkAddRequest<'a> {
-    url: &'a str,
-    #[oauth1(skip_if = str::is_empty)]
-    tags: &'a str,
+#[derive(Serialize)]
+struct TagNameRequest<'a> {
+    name: &'a str,
+}
+
+#[derive(Serialize)]
+struct MoveBookmarkRequest<'a> {
+    section: &'a str,
 }
 
 #[derive(Clone)]
@@ -415,13 +347,7 @@ impl InstapaperClient {
         request: reqwest::RequestBuilder,
     ) -> Result<T, InstapaperError> {
         let response = request.send().await.map_err(InstapaperError::Transport)?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(error_from_response(response).await);
-        }
-        let body = response.text().await.map_err(InstapaperError::Transport)?;
-        serde_json::from_str(&body)
-            .map_err(|error| InstapaperError::MalformedResponse(error.to_string()))
+        parse_json_response(response).await
     }
 
     pub async fn get_current_user(
@@ -518,19 +444,25 @@ async fn error_from_response(response: Response) -> InstapaperError {
     map_status(status, message, retry_after)
 }
 
-fn legacy_error(status: u16, error: ErrorResponse) -> InstapaperError {
-    if error.error_code == 1040 {
-        InstapaperError::RateLimited {
-            status,
-            message: Some(error.message),
-            retry_after: None,
-        }
-    } else {
-        InstapaperError::UnexpectedStatus {
-            status,
-            message: Some(format!("API error {}: {}", error.error_code, error.message)),
-        }
+async fn parse_json_response<T: DeserializeOwned>(
+    response: Response,
+) -> Result<T, InstapaperError> {
+    if !response.status().is_success() {
+        return Err(error_from_response(response).await);
     }
+    let body = response.text().await.map_err(InstapaperError::Transport)?;
+    serde_json::from_str(&body)
+        .map_err(|error| InstapaperError::MalformedResponse(error.to_string()))
+}
+
+fn bearer_authorization(tokens: &Credentials) -> Result<HeaderValue, InstapaperError> {
+    let mut authorization = HeaderValue::from_str(&format!("Bearer {}", tokens.access_token()))
+        .map_err(|_| InstapaperError::Authentication {
+            status: 401,
+            message: Some("Access token contains invalid characters".to_string()),
+        })?;
+    authorization.set_sensitive(true);
+    Ok(authorization)
 }
 
 fn token_error_from_response(response: &Response) -> Option<TokenError> {
@@ -643,12 +575,7 @@ async fn get_bookmarks_at(
     tokens: &Credentials,
 ) -> Result<Vec<InstapaperBookmark>, InstapaperError> {
     let base_url = base_url.trim_end_matches('/');
-    let mut authorization = HeaderValue::from_str(&format!("Bearer {}", tokens.access_token()))
-        .map_err(|_| InstapaperError::Authentication {
-            status: 401,
-            message: Some("Access token contains invalid characters".to_string()),
-        })?;
-    authorization.set_sensitive(true);
+    let authorization = bearer_authorization(tokens)?;
 
     let mut bookmarks = Vec::new();
     let mut seen_ids = HashSet::new();
@@ -700,7 +627,7 @@ pub async fn archive_bookmark(
     client: &Client,
     tokens: &Credentials,
     bookmark_id: i64,
-) -> Result<(), InstapaperError> {
+) -> Result<InstapaperBookmark, InstapaperError> {
     archive_bookmark_at(client, BASE_URL, tokens, bookmark_id).await
 }
 
@@ -709,51 +636,23 @@ async fn archive_bookmark_at(
     base_url: &str,
     tokens: &Credentials,
     bookmark_id: i64,
-) -> Result<(), InstapaperError> {
-    let url = format!("{}/api/1/bookmarks/archive", base_url);
-
-    let request = BookmarkArchiveRequest { bookmark_id };
-    let secret = tokens.oauth_token_secret.clone().unwrap_or_default();
-    let token = oauth1_request::Token::from_parts(
-        CONSUMER_KEY,
-        CONSUMER_SECRET,
-        &tokens.access_token,
-        &secret,
+) -> Result<InstapaperBookmark, InstapaperError> {
+    let api_url = format!(
+        "{}/api/2/bookmarks/{bookmark_id}/move",
+        base_url.trim_end_matches('/')
     );
+    let authorization = bearer_authorization(tokens)?;
+    let request = MoveBookmarkRequest { section: "archive" };
 
-    let auth_header = oauth1_request::post(&url, &request, &token, oauth1_request::HmacSha1::new());
+    let response = client
+        .post(&api_url)
+        .header(AUTHORIZATION, authorization)
+        .header(ACCEPT, "application/json")
+        .json(&request)
+        .send()
+        .await?;
 
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        AUTHORIZATION,
-        HeaderValue::from_str(&auth_header).expect("Invalid auth header"),
-    );
-    headers.insert(
-        CONTENT_TYPE,
-        HeaderValue::from_static("application/x-www-form-urlencoded"),
-    );
-
-    let body = format!("bookmark_id={}", bookmark_id);
-
-    let response = client.post(&url).headers(headers).body(body).send().await?;
-
-    if !response.status().is_success() {
-        return Err(error_from_response(response).await);
-    }
-
-    let status = response.status().as_u16();
-    let body = response.text().await.map_err(InstapaperError::Transport)?;
-    if !body.trim().is_empty() {
-        let items: Vec<InstapaperResponse> = serde_json::from_str(&body)
-            .map_err(|error| InstapaperError::MalformedResponse(error.to_string()))?;
-        for item in items {
-            if let InstapaperResponse::Error(error) = item {
-                return Err(legacy_error(status, error));
-            }
-        }
-    }
-
-    Ok(())
+    parse_json_response(response).await
 }
 
 pub async fn add_bookmark(
@@ -765,82 +664,34 @@ pub async fn add_bookmark(
     add_bookmark_at(client, BASE_URL, tokens, url, tags).await
 }
 
-async fn add_bookmark_at(
+pub(crate) async fn add_bookmark_at(
     client: &Client,
     base_url: &str,
     tokens: &Credentials,
     url: &str,
     tags: &[String],
 ) -> Result<InstapaperBookmark, InstapaperError> {
-    let api_url = format!("{}/api/1/bookmarks/add", base_url);
-
-    let tags_str = if !tags.is_empty() {
-        let tags_json: Vec<serde_json::Value> = tags
-            .iter()
-            .map(|t| serde_json::json!({"name": t}))
-            .collect();
-        serde_json::to_string(&tags_json).unwrap()
-    } else {
-        String::new()
-    };
-
-    let request = BookmarkAddRequest {
+    let api_url = format!("{}/api/2/bookmarks", base_url.trim_end_matches('/'));
+    let authorization = bearer_authorization(tokens)?;
+    let request = CreateBookmarkRequest {
         url,
-        tags: &tags_str,
+        tags: tags
+            .iter()
+            .map(|name| TagNameRequest {
+                name: name.as_str(),
+            })
+            .collect(),
     };
-    let secret = tokens.oauth_token_secret.clone().unwrap_or_default();
-    let token = oauth1_request::Token::from_parts(
-        CONSUMER_KEY,
-        CONSUMER_SECRET,
-        &tokens.access_token,
-        &secret,
-    );
-
-    let auth_header =
-        oauth1_request::post(&api_url, &request, &token, oauth1_request::HmacSha1::new());
-
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        AUTHORIZATION,
-        HeaderValue::from_str(&auth_header).expect("Invalid auth header"),
-    );
-    headers.insert(
-        CONTENT_TYPE,
-        HeaderValue::from_static("application/x-www-form-urlencoded"),
-    );
-
-    let mut body = format!("url={}", urlencoding::encode(url));
-    if !tags_str.is_empty() {
-        body.push_str(&format!("&tags={}", urlencoding::encode(&tags_str)));
-    }
 
     let response = client
         .post(&api_url)
-        .headers(headers)
-        .body(body)
+        .header(AUTHORIZATION, authorization)
+        .header(ACCEPT, "application/json")
+        .json(&request)
         .send()
         .await?;
 
-    if !response.status().is_success() {
-        return Err(error_from_response(response).await);
-    }
-
-    let status = response.status().as_u16();
-    let text = response.text().await?;
-    let items: Vec<InstapaperResponse> = serde_json::from_str(&text)
-        .map_err(|error| InstapaperError::MalformedResponse(error.to_string()))?;
-
-    for item in items {
-        match item {
-            InstapaperResponse::Bookmark(bookmark) => return Ok(bookmark.into()),
-            InstapaperResponse::Error(error) => return Err(legacy_error(status, error)),
-            _ => {}
-        }
-    }
-
-    Err(InstapaperError::MalformedResponse(
-        "No bookmark in response".to_string(),
-    ))
+    parse_json_response(response).await
 }
 
 #[cfg(test)]
@@ -1830,249 +1681,299 @@ mod tests {
     async fn test_archive_bookmark_success() {
         let mut server = Server::new_async().await;
         let mock = server
-            .mock("POST", "/api/1/bookmarks/archive")
-            .with_status(200)
-            .create_async()
-            .await;
-
-        let client = client();
-        let tokens = create_test_tokens();
-        let result = archive_bookmark_at(&client, &server.url(), &tokens, 12345).await;
-
-        mock.assert_async().await;
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_archive_bookmark_unauthorized() {
-        let mut server = Server::new_async().await;
-        let mock = server
-            .mock("POST", "/api/1/bookmarks/archive")
-            .with_status(401)
-            .create_async()
-            .await;
-
-        let client = client();
-        let tokens = create_test_tokens();
-        let result = archive_bookmark_at(&client, &server.url(), &tokens, 12345).await;
-
-        mock.assert_async().await;
-        assert!(matches!(
-            result,
-            Err(InstapaperError::Authentication { status: 401, .. })
-        ));
-    }
-
-    #[tokio::test]
-    async fn test_archive_bookmark_server_error_is_not_success() {
-        let mut server = Server::new_async().await;
-        let mock = server
-            .mock("POST", "/api/1/bookmarks/archive")
-            .with_status(500)
-            .with_body("not json")
-            .create_async()
-            .await;
-
-        let client = client();
-        let tokens = create_test_tokens();
-        let result = archive_bookmark_at(&client, &server.url(), &tokens, 12345).await;
-
-        mock.assert_async().await;
-        assert!(matches!(
-            result,
-            Err(InstapaperError::Server {
-                status: 500,
-                message: None
-            })
-        ));
-    }
-
-    #[tokio::test]
-    async fn test_archive_bookmark_error_payload_is_not_success() {
-        let mut server = Server::new_async().await;
-        let mock = server
-            .mock("POST", "/api/1/bookmarks/archive")
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(r#"[{"type":"error","error_code":1040,"message":"Rate limit exceeded"}]"#)
-            .create_async()
-            .await;
-
-        let client = client();
-        let tokens = create_test_tokens();
-        let result = archive_bookmark_at(&client, &server.url(), &tokens, 12345).await;
-
-        mock.assert_async().await;
-        assert!(matches!(result, Err(InstapaperError::RateLimited { .. })));
-    }
-
-    #[tokio::test]
-    async fn test_add_bookmark_success() {
-        let mut server = Server::new_async().await;
-        let mock = server
-            .mock("POST", "/api/1/bookmarks/add")
+            .mock("POST", "/api/2/bookmarks/12345/move")
+            .match_header("authorization", "Bearer test_token")
+            .match_header("accept", "application/json")
+            .match_header("content-type", "application/json")
+            .match_body(r#"{"section":"archive"}"#)
+            .expect(1)
             .with_status(200)
             .with_header("content-type", "application/json")
             .with_body(
-                r#"[
-                {"type":"bookmark","bookmark_id":999,"title":"New Article","url":"https://example.com/new","description":"","time":1234567890.0,"progress":0.0,"hash":"xyz","starred":"0"}
-            ]"#,
+                r#"{"id":12345,"title":"Archived Article","url":"https://example.com/a","time":1234567890,"archived":true,"tags":[]}"#,
             )
             .create_async()
             .await;
 
         let client = client();
         let tokens = create_test_tokens();
-        let result = add_bookmark_at(
+        let bookmark = archive_bookmark_at(&client, &server.url(), &tokens, 12345)
+            .await
+            .unwrap();
+
+        mock.assert_async().await;
+        assert_eq!(bookmark.id, 12345);
+        assert!(bookmark.archived);
+    }
+
+    #[tokio::test]
+    async fn test_archive_bookmark_maps_http_errors() {
+        let cases = [
+            (400u16, "validation"),
+            (401, "authentication"),
+            (403, "permission"),
+            (429, "rate_limited"),
+            (500, "server"),
+            (503, "server"),
+        ];
+
+        for (status, category) in cases {
+            let mut server = Server::new_async().await;
+            let mock = server
+                .mock("POST", "/api/2/bookmarks/12345/move")
+                .with_status(status as usize)
+                .with_body(format!(
+                    r#"{{"error":{{"code":{status},"message":"error {status}"}}}}"#
+                ))
+                .create_async()
+                .await;
+
+            let client = client();
+            let tokens = create_test_tokens();
+            let error = archive_bookmark_at(&client, &server.url(), &tokens, 12345)
+                .await
+                .unwrap_err();
+
+            mock.assert_async().await;
+            match (category, &error) {
+                ("validation", InstapaperError::Validation { status: actual, .. })
+                | ("authentication", InstapaperError::Authentication { status: actual, .. })
+                | ("permission", InstapaperError::Permission { status: actual, .. })
+                | ("rate_limited", InstapaperError::RateLimited { status: actual, .. })
+                | ("server", InstapaperError::Server { status: actual, .. }) => {
+                    assert_eq!(*actual, status)
+                }
+                _ => panic!("unexpected error for status {status}: {error:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_archive_bookmark_rejects_malformed_success_response() {
+        let mut server = Server::new_async().await;
+        let mock = server
+            .mock("POST", "/api/2/bookmarks/12345/move")
+            .with_status(200)
+            .with_body("null")
+            .create_async()
+            .await;
+
+        let client = client();
+        let tokens = create_test_tokens();
+        let result = archive_bookmark_at(&client, &server.url(), &tokens, 12345).await;
+
+        mock.assert_async().await;
+        assert!(matches!(result, Err(InstapaperError::MalformedResponse(_))));
+    }
+
+    #[tokio::test]
+    async fn test_add_bookmark_success_without_tags() {
+        let mut server = Server::new_async().await;
+        let mock = server
+            .mock("POST", "/api/2/bookmarks")
+            .match_header("authorization", "Bearer test_token")
+            .match_header("accept", "application/json")
+            .match_header("content-type", "application/json")
+            .match_body(r#"{"url":"https://example.com/new"}"#)
+            .expect(1)
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                r#"{"id":999,"title":"New Article","url":"https://example.com/new","time":1234567890,"tags":[]}"#,
+            )
+            .create_async()
+            .await;
+
+        let client = client();
+        let tokens = create_test_tokens();
+        let bookmark = add_bookmark_at(
             &client,
             &server.url(),
             &tokens,
             "https://example.com/new",
             &[],
         )
-        .await;
+        .await
+        .unwrap();
 
         mock.assert_async().await;
-        assert!(result.is_ok());
-        let bookmark = result.unwrap();
         assert_eq!(bookmark.id, 999);
         assert_eq!(bookmark.title.as_deref(), Some("New Article"));
     }
 
     #[tokio::test]
-    async fn test_add_bookmark_unauthorized() {
+    async fn test_add_bookmark_sends_json_tags_array() {
         let mut server = Server::new_async().await;
         let mock = server
-            .mock("POST", "/api/1/bookmarks/add")
-            .with_status(401)
-            .create_async()
-            .await;
-
-        let client = client();
-        let tokens = create_test_tokens();
-        let result = add_bookmark_at(
-            &client,
-            &server.url(),
-            &tokens,
-            "https://example.com/new",
-            &[],
-        )
-        .await;
-
-        mock.assert_async().await;
-        assert!(matches!(
-            result,
-            Err(InstapaperError::Authentication { status: 401, .. })
-        ));
-    }
-
-    #[tokio::test]
-    async fn test_add_bookmark_rate_limited() {
-        let mut server = Server::new_async().await;
-        let mock = server
-            .mock("POST", "/api/1/bookmarks/add")
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(r#"[{"type":"error","error_code":1040,"message":"Rate limit exceeded"}]"#)
-            .create_async()
-            .await;
-
-        let client = client();
-        let tokens = create_test_tokens();
-        let result = add_bookmark_at(
-            &client,
-            &server.url(),
-            &tokens,
-            "https://example.com/new",
-            &[],
-        )
-        .await;
-
-        mock.assert_async().await;
-        assert!(matches!(result, Err(InstapaperError::RateLimited { .. })));
-    }
-
-    #[tokio::test]
-    async fn test_add_bookmark_with_tags() {
-        let mut server = Server::new_async().await;
-        let mock = server
-            .mock("POST", "/api/1/bookmarks/add")
+            .mock("POST", "/api/2/bookmarks")
+            .match_header("authorization", "Bearer test_token")
+            .match_header("content-type", "application/json")
+            .match_body(
+                r#"{"url":"https://example.com/tagged","tags":[{"name":"rust language"},{"name":"say \"hi\""},{"name":"日本語"}]}"#,
+            )
+            .expect(1)
             .with_status(200)
             .with_header("content-type", "application/json")
             .with_body(
-                r#"[
-                {"type":"bookmark","bookmark_id":1000,"title":"Tagged Article","url":"https://example.com/tagged","description":"","time":0.0,"progress":0.0,"hash":"","starred":"0","tags":[{"id":1,"name":"Rust"},{"id":2,"name":"Programming"}]}
-            ]"#,
+                r#"{"id":1000,"title":"Tagged Article","url":"https://example.com/tagged","time":0,"tags":[{"id":1,"name":"rust language"},{"id":2,"name":"say \"hi\""},{"id":3,"name":"日本語"}]}"#,
             )
             .create_async()
             .await;
 
         let client = client();
         let tokens = create_test_tokens();
-        let tags = vec!["Rust".to_string(), "Programming".to_string()];
-        let result = add_bookmark_at(
+        let tags = vec![
+            "rust language".to_string(),
+            "say \"hi\"".to_string(),
+            "日本語".to_string(),
+        ];
+        let bookmark = add_bookmark_at(
             &client,
             &server.url(),
             &tokens,
             "https://example.com/tagged",
             &tags,
         )
+        .await
+        .unwrap();
+
+        mock.assert_async().await;
+        assert_eq!(bookmark.id, 1000);
+        assert_eq!(bookmark.tags.len(), 3);
+        assert_eq!(bookmark.tags[0].name, "rust language");
+        assert_eq!(bookmark.tags[1].name, "say \"hi\"");
+        assert_eq!(bookmark.tags[2].name, "日本語");
+    }
+
+    #[tokio::test]
+    async fn test_add_bookmark_reuses_existing_bookmark_id() {
+        let mut server = Server::new_async().await;
+        let mock = server
+            .mock("POST", "/api/2/bookmarks")
+            .match_body(r#"{"url":"https://example.com/existing"}"#)
+            .expect(1)
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                r#"{"id":42,"title":"Existing","url":"https://example.com/existing","time":10,"tags":[]}"#,
+            )
+            .create_async()
+            .await;
+
+        let client = client();
+        let tokens = create_test_tokens();
+        let bookmark = add_bookmark_at(
+            &client,
+            &server.url(),
+            &tokens,
+            "https://example.com/existing",
+            &[],
+        )
+        .await
+        .unwrap();
+
+        mock.assert_async().await;
+        assert_eq!(bookmark.id, 42);
+    }
+
+    #[tokio::test]
+    async fn test_add_bookmark_maps_http_errors() {
+        let cases = [
+            (400u16, "validation"),
+            (401, "authentication"),
+            (403, "permission"),
+            (429, "rate_limited"),
+            (500, "server"),
+        ];
+
+        for (status, category) in cases {
+            let mut server = Server::new_async().await;
+            let mock = server
+                .mock("POST", "/api/2/bookmarks")
+                .with_status(status as usize)
+                .create_async()
+                .await;
+
+            let client = client();
+            let tokens = create_test_tokens();
+            let error = add_bookmark_at(
+                &client,
+                &server.url(),
+                &tokens,
+                "https://example.com/new",
+                &[],
+            )
+            .await
+            .unwrap_err();
+
+            mock.assert_async().await;
+            match (category, &error) {
+                ("validation", InstapaperError::Validation { status: actual, .. })
+                | ("authentication", InstapaperError::Authentication { status: actual, .. })
+                | ("permission", InstapaperError::Permission { status: actual, .. })
+                | ("rate_limited", InstapaperError::RateLimited { status: actual, .. })
+                | ("server", InstapaperError::Server { status: actual, .. }) => {
+                    assert_eq!(*actual, status)
+                }
+                _ => panic!("unexpected error for status {status}: {error:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_add_bookmark_rejects_malformed_success_response() {
+        let mut server = Server::new_async().await;
+        let mock = server
+            .mock("POST", "/api/2/bookmarks")
+            .with_status(200)
+            .with_body(r#"{"unexpected":true}"#)
+            .create_async()
+            .await;
+
+        let client = client();
+        let tokens = create_test_tokens();
+        let result = add_bookmark_at(
+            &client,
+            &server.url(),
+            &tokens,
+            "https://example.com/new",
+            &[],
+        )
         .await;
 
         mock.assert_async().await;
-        assert!(result.is_ok());
-        let bookmark = result.unwrap();
-        assert_eq!(bookmark.id, 1000);
-        assert_eq!(bookmark.tags.len(), 2);
-        assert_eq!(bookmark.tags[0].name, "Rust");
-        assert_eq!(bookmark.tags[1].name, "Programming");
+        assert!(matches!(result, Err(InstapaperError::MalformedResponse(_))));
     }
 
     #[test]
     fn test_deserialize_bookmark_with_tags() {
         let json = r#"{
-            "type": "bookmark",
-            "bookmark_id": 1,
+            "id": 1,
             "title": "Test",
             "url": "https://example.com",
             "description": "",
-            "time": 0.0,
-            "progress": 0.0,
-            "hash": "",
-            "starred": "0",
+            "time": 0,
             "tags": [{"id": 12, "name": "Rust"}, {"id": 13, "name": "Programming"}]
         }"#;
 
-        let response: InstapaperResponse = serde_json::from_str(json).unwrap();
-        if let InstapaperResponse::Bookmark(bookmark) = response {
-            assert_eq!(bookmark.tags.len(), 2);
-            assert_eq!(bookmark.tags[0].name, "Rust");
-            assert_eq!(bookmark.tags[0].id, 12);
-            assert_eq!(bookmark.tags[1].name, "Programming");
-        } else {
-            panic!("Expected Bookmark variant");
-        }
+        let bookmark: InstapaperBookmark = serde_json::from_str(json).unwrap();
+        assert_eq!(bookmark.tags.len(), 2);
+        assert_eq!(bookmark.tags[0].name, "Rust");
+        assert_eq!(bookmark.tags[0].id, 12);
+        assert_eq!(bookmark.tags[1].name, "Programming");
     }
 
     #[test]
     fn test_deserialize_bookmark_without_tags() {
         let json = r#"{
-            "type": "bookmark",
-            "bookmark_id": 1,
+            "id": 1,
             "title": "Test",
             "url": "https://example.com",
             "description": "",
-            "time": 0.0,
-            "progress": 0.0,
-            "hash": "",
-            "starred": "0"
+            "time": 0
         }"#;
 
-        let response: InstapaperResponse = serde_json::from_str(json).unwrap();
-        if let InstapaperResponse::Bookmark(bookmark) = response {
-            assert!(bookmark.tags.is_empty());
-        } else {
-            panic!("Expected Bookmark variant");
-        }
+        let bookmark: InstapaperBookmark = serde_json::from_str(json).unwrap();
+        assert!(bookmark.tags.is_empty());
     }
 }

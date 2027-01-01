@@ -34,8 +34,9 @@ pub(super) struct App {
     username: String,
     article_html: Option<String>,
     article_title: Option<String>,
-    article_uri: Option<String>,
+    article_uri: Option<Option<String>>,
     article_item_id: Option<String>,
+    allow_cache_save: bool,
     toaster: Toaster,
     login_dialog: Option<Controller<LoginDialog>>,
     pending_login: Option<oauth::PendingAttempt>,
@@ -60,7 +61,7 @@ pub(super) enum AppMsg {
     LoginCompleted(Credentials, String),
     LoginCancelled,
     Logout,
-    ArticleSelected(String, String, String, String, f64, Vec<String>),
+    ArticleSelected(String, Option<String>, String, String, f64, Vec<String>),
     ArticleActivated(u32),
     RefreshArticles,
     ArchiveArticle,
@@ -322,7 +323,18 @@ impl Component for App {
             sidebar_sender.input(AppMsg::ArticleActivated(position));
         });
 
-        let cached_articles = articles::read_articles().unwrap_or_default();
+        let (cached_articles, allow_cache_save) = match articles::read_articles() {
+            Ok(Some(articles)) => (articles, true),
+            Ok(None) => (Vec::new(), true),
+            Err(error) => {
+                let message = format!("{}: {}", gettext("Could not read cached articles"), error);
+                startup_error = Some(match startup_error {
+                    Some(existing) => format!("{existing}\n{message}"),
+                    None => message,
+                });
+                (Vec::new(), false)
+            }
+        };
 
         let all_articles: Vec<Article> = cached_articles
             .iter()
@@ -362,6 +374,7 @@ impl Component for App {
             article_title: None,
             article_uri: None,
             article_item_id: None,
+            allow_cache_save,
             loading: false,
             toaster: Toaster::default(),
             login_dialog: None,
@@ -467,11 +480,15 @@ impl Component for App {
                         tags,
                     });
 
-                sender.oneshot_command(async move {
-                    let article = get_html(Some(uri)).await;
-                    let html = Readability::extract(&article, None).await;
-                    CommandMsg::ScrapedArticle(html.unwrap())
-                });
+                if let Some(uri) = uri {
+                    sender.oneshot_command(async move {
+                        let article = get_html(Some(uri)).await;
+                        let html = Readability::extract(&article, None).await;
+                        CommandMsg::ScrapedArticle(html.unwrap())
+                    });
+                } else {
+                    self.article_html = None;
+                }
             }
             AppMsg::StartLogin => {
                 let login_dialog =
@@ -580,8 +597,8 @@ impl Component for App {
                     });
                 }
             }
-            AppMsg::CopyArticleUrl => match self.article_uri.clone() {
-                Some(uri) => {
+            AppMsg::CopyArticleUrl => {
+                if let Some(Some(uri)) = self.article_uri.clone() {
                     let _ = crate::persistence::clipboard::copy(&uri);
                     let toast = adw::Toast::builder()
                         .title(&gettext("URL copied to clipboard"))
@@ -589,11 +606,10 @@ impl Component for App {
                         .build();
                     self.toaster.add_toast(toast);
                 }
-                None => {}
-            },
+            }
             AppMsg::OpenArticle => {
-                if let Some(uri) = self.article_uri.clone() {
-                    sender.oneshot_command(async move { CommandMsg::OpenUrl(uri.to_owned()) });
+                if let Some(Some(uri)) = self.article_uri.clone() {
+                    sender.oneshot_command(async move { CommandMsg::OpenUrl(uri) });
                 }
             }
             AppMsg::ShowAddBookmarkDialog => {
@@ -692,6 +708,7 @@ impl Component for App {
         match message {
             CommandMsg::RefreshedArticles(entries) => {
                 self.loading = false;
+                self.allow_cache_save = true;
 
                 self.all_articles = entries.clone();
 
@@ -781,19 +798,21 @@ impl Component for App {
 
     fn shutdown(&mut self, widgets: &mut Self::Widgets, _output: relm4::Sender<Self::Output>) {
         self.pending_login = None;
-        let current_articles: Vec<PersistedArticle> = self
-            .all_articles
-            .iter()
-            .map(|a| PersistedArticle {
-                title: a.title.clone(),
-                uri: a.uri.clone(),
-                item_id: a.item_id.clone(),
-                description: a.description.clone(),
-                time: a.time,
-                tags: a.tags.clone(),
-            })
-            .collect();
-        let _ = articles::save_articles(&current_articles);
+        if self.allow_cache_save {
+            let current_articles: Vec<PersistedArticle> = self
+                .all_articles
+                .iter()
+                .map(|a| PersistedArticle {
+                    title: a.title.clone(),
+                    uri: a.uri.clone(),
+                    item_id: a.item_id.clone(),
+                    description: a.description.clone(),
+                    time: a.time,
+                    tags: a.tags.clone(),
+                })
+                .collect();
+            let _ = articles::save_articles(&current_articles);
+        }
 
         widgets.save_window_size().unwrap();
     }
@@ -949,7 +968,7 @@ mod tests {
     fn make_article(title: &str, id: &str, tags: Vec<String>) -> Article {
         Article {
             title: title.to_string(),
-            uri: format!("https://example.com/{}", id),
+            uri: Some(format!("https://example.com/{}", id)),
             item_id: id.to_string(),
             description: format!("About {}", title),
             time: 0.0,

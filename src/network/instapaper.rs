@@ -175,10 +175,81 @@ pub struct InstapaperTag {
     pub name: String,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[allow(dead_code)]
+pub struct InstapaperProgress {
+    #[serde(default)]
+    pub percentage: f64,
+    #[serde(default)]
+    pub timestamp: i64,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct InstapaperBookmark {
+    pub id: i64,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub image: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub progress: Option<InstapaperProgress>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub liked: bool,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub archived: bool,
+    #[serde(default)]
+    pub time: i64,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub pubtime: Option<i64>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub author: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub folder_id: Option<i64>,
+    #[serde(default)]
+    pub tags: Vec<InstapaperTag>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub private_source: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub category: i64,
+    #[serde(flatten)]
+    #[allow(dead_code)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct InstapaperBookmarkPage {
+    #[serde(default)]
+    pub bookmarks: Vec<InstapaperBookmark>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub total: i64,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub deleted_ids: Vec<i64>,
+    #[serde(flatten)]
+    #[allow(dead_code)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct InstapaperBookmarkV1 {
     pub bookmark_id: i64,
+    #[serde(default)]
     pub title: String,
+    #[serde(default)]
     pub url: String,
     #[serde(default)]
     #[allow(dead_code)]
@@ -191,7 +262,6 @@ pub struct InstapaperBookmark {
     #[serde(default)]
     pub description: String,
     #[serde(default)]
-    #[allow(dead_code)]
     pub starred: String,
     #[serde(default)]
     pub tags: Vec<InstapaperTag>,
@@ -200,10 +270,33 @@ pub struct InstapaperBookmark {
     pub extra: HashMap<String, serde_json::Value>,
 }
 
+impl From<InstapaperBookmarkV1> for InstapaperBookmark {
+    fn from(bookmark: InstapaperBookmarkV1) -> Self {
+        Self {
+            id: bookmark.bookmark_id,
+            url: (!bookmark.url.is_empty()).then_some(bookmark.url),
+            title: Some(bookmark.title),
+            description: Some(bookmark.description),
+            image: None,
+            progress: None,
+            liked: bookmark.starred == "1" || bookmark.starred == "true",
+            archived: false,
+            time: bookmark.time as i64,
+            pubtime: None,
+            author: None,
+            folder_id: None,
+            tags: bookmark.tags,
+            private_source: None,
+            category: 0,
+            extra: bookmark.extra,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum InstapaperResponse {
-    Bookmark(InstapaperBookmark),
+    Bookmark(InstapaperBookmarkV1),
     #[allow(dead_code)]
     Meta(MetaResponse),
     Error(ErrorResponse),
@@ -240,11 +333,6 @@ struct XAuthRequest<'a> {
     x_auth_username: &'a str,
     x_auth_password: &'a str,
     x_auth_mode: &'a str,
-}
-
-#[derive(oauth1_request::Request)]
-struct BookmarksListRequest {
-    limit: u32,
 }
 
 #[derive(oauth1_request::Request)]
@@ -553,33 +641,22 @@ async fn get_bookmarks_at(
     base_url: &str,
     tokens: &Credentials,
 ) -> Result<Vec<InstapaperBookmark>, InstapaperError> {
-    let url = format!("{}/api/1/bookmarks/list", base_url);
-
-    let request = BookmarksListRequest { limit: 500 };
-    let secret = tokens.oauth_token_secret.clone().unwrap_or_default();
-    let token = oauth1_request::Token::from_parts(
-        CONSUMER_KEY,
-        CONSUMER_SECRET,
-        &tokens.access_token,
-        &secret,
+    let url = format!(
+        "{}/api/2/bookmarks?limit=500",
+        base_url.trim_end_matches('/')
     );
 
-    let auth_header = oauth1_request::post(&url, &request, &token, oauth1_request::HmacSha1::new());
-
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        AUTHORIZATION,
-        HeaderValue::from_str(&auth_header).expect("Invalid auth header"),
-    );
-    headers.insert(
-        CONTENT_TYPE,
-        HeaderValue::from_static("application/x-www-form-urlencoded"),
-    );
+    let mut authorization = HeaderValue::from_str(&format!("Bearer {}", tokens.access_token()))
+        .map_err(|_| InstapaperError::Authentication {
+            status: 401,
+            message: Some("Access token contains invalid characters".to_string()),
+        })?;
+    authorization.set_sensitive(true);
 
     let response = client
-        .post(&url)
-        .headers(headers)
-        .body("limit=500")
+        .get(&url)
+        .header(AUTHORIZATION, authorization)
+        .header(ACCEPT, "application/json")
         .send()
         .await?;
 
@@ -587,21 +664,11 @@ async fn get_bookmarks_at(
         return Err(error_from_response(response).await);
     }
 
-    let status = response.status().as_u16();
     let body = response.text().await.map_err(InstapaperError::Transport)?;
-    let items: Vec<InstapaperResponse> = serde_json::from_str(&body)
+    let page: InstapaperBookmarkPage = serde_json::from_str(&body)
         .map_err(|error| InstapaperError::MalformedResponse(error.to_string()))?;
 
-    let mut bookmarks = Vec::new();
-    for item in items {
-        match item {
-            InstapaperResponse::Bookmark(bookmark) => bookmarks.push(bookmark),
-            InstapaperResponse::Error(error) => return Err(legacy_error(status, error)),
-            _ => {}
-        }
-    }
-
-    Ok(bookmarks)
+    Ok(page.bookmarks)
 }
 
 pub async fn archive_bookmark(
@@ -740,7 +807,7 @@ async fn add_bookmark_at(
 
     for item in items {
         match item {
-            InstapaperResponse::Bookmark(bookmark) => return Ok(bookmark),
+            InstapaperResponse::Bookmark(bookmark) => return Ok(bookmark.into()),
             InstapaperResponse::Error(error) => return Err(legacy_error(status, error)),
             _ => {}
         }
@@ -1246,15 +1313,36 @@ mod tests {
     async fn test_get_bookmarks_success() {
         let mut server = Server::new_async().await;
         let mock = server
-            .mock("POST", "/api/1/bookmarks/list")
+            .mock("GET", "/api/2/bookmarks?limit=500")
+            .match_header("authorization", "Bearer test_token")
+            .match_header("accept", "application/json")
             .with_status(200)
             .with_header("content-type", "application/json")
             .with_body(
-                r#"[
-                {"type":"meta"},
-                {"type":"user","user_id":123,"username":"test"},
-                {"type":"bookmark","bookmark_id":1,"title":"Test Article","url":"https://example.com","description":"Test desc","time":1234567890.0,"progress":0.0,"hash":"abc","starred":"0"}
-            ]"#,
+                r#"{
+                "bookmarks": [
+                    {
+                        "id": 1,
+                        "title": "Test Article",
+                        "url": "https://example.com",
+                        "description": "Test desc",
+                        "image": null,
+                        "progress": {"percentage": 0.42, "timestamp": 1755000000},
+                        "liked": true,
+                        "archived": false,
+                        "time": 1234567890,
+                        "pubtime": null,
+                        "author": null,
+                        "folder_id": null,
+                        "tags": [{"id": 9, "name": "Recipes", "slug": "recipes", "count": 12, "baton": null}],
+                        "private_source": null,
+                        "category": 0,
+                        "unknown_field": {"nested": true}
+                    }
+                ],
+                "total": 1,
+                "unknown_page_field": true
+            }"#,
             )
             .create_async()
             .await;
@@ -1267,17 +1355,86 @@ mod tests {
         assert!(result.is_ok());
         let bookmarks = result.unwrap();
         assert_eq!(bookmarks.len(), 1);
-        assert_eq!(bookmarks[0].bookmark_id, 1);
-        assert_eq!(bookmarks[0].title, "Test Article");
-        assert_eq!(bookmarks[0].url, "https://example.com");
+        assert_eq!(bookmarks[0].id, 1);
+        assert_eq!(bookmarks[0].title.as_deref(), Some("Test Article"));
+        assert_eq!(bookmarks[0].url.as_deref(), Some("https://example.com"));
+        assert_eq!(bookmarks[0].time, 1234567890);
+        assert!(bookmarks[0].liked);
+        assert!(!bookmarks[0].archived);
+        assert_eq!(bookmarks[0].progress.as_ref().unwrap().percentage, 0.42);
+        assert_eq!(bookmarks[0].tags[0].name, "Recipes");
+    }
+
+    #[tokio::test]
+    async fn test_get_bookmarks_accepts_null_fields_unknown_category_and_unicode() {
+        let mut server = Server::new_async().await;
+        let mock = server
+            .mock("GET", "/api/2/bookmarks?limit=500")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                r#"{
+                "bookmarks": [
+                    {
+                        "id": 9007199254740993,
+                        "title": null,
+                        "url": null,
+                        "description": null,
+                        "image": null,
+                        "progress": {"percentage": 0.0, "timestamp": 0},
+                        "liked": false,
+                        "archived": true,
+                        "time": 1755000000,
+                        "pubtime": null,
+                        "author": null,
+                        "folder_id": null,
+                        "tags": [],
+                        "private_source": null,
+                        "category": 99
+                    },
+                    {
+                        "id": 2,
+                        "title": "日本語の記事",
+                        "url": "https://example.com/日本語",
+                        "description": "説明",
+                        "tags": [{"name": "タグ"}],
+                        "time": 1755000001,
+                        "category": 5
+                    }
+                ],
+                "total": 2
+            }"#,
+            )
+            .create_async()
+            .await;
+
+        let client = client();
+        let tokens = create_test_tokens();
+        let bookmarks = get_bookmarks_at(&client, &server.url(), &tokens)
+            .await
+            .unwrap();
+
+        mock.assert_async().await;
+        assert_eq!(bookmarks.len(), 2);
+        assert_eq!(bookmarks[0].id, 9007199254740993);
+        assert_eq!(bookmarks[0].title, None);
+        assert_eq!(bookmarks[0].url, None);
+        assert_eq!(bookmarks[0].description, None);
+        assert!(bookmarks[0].tags.is_empty());
+        assert!(bookmarks[0].archived);
+        assert_eq!(bookmarks[1].title.as_deref(), Some("日本語の記事"));
+        assert_eq!(bookmarks[1].description.as_deref(), Some("説明"));
+        assert_eq!(bookmarks[1].tags[0].name, "タグ");
     }
 
     #[tokio::test]
     async fn test_get_bookmarks_unauthorized() {
         let mut server = Server::new_async().await;
         let mock = server
-            .mock("POST", "/api/1/bookmarks/list")
+            .mock("GET", "/api/2/bookmarks?limit=500")
             .with_status(401)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"error":{"code":401,"message":"Unauthorized"}}"#)
             .create_async()
             .await;
 
@@ -1293,13 +1450,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_get_bookmarks_error_item_is_not_empty_success() {
+    async fn test_get_bookmarks_rejects_malformed_page() {
         let mut server = Server::new_async().await;
         let mock = server
-            .mock("POST", "/api/1/bookmarks/list")
+            .mock("GET", "/api/2/bookmarks?limit=500")
             .with_status(200)
             .with_header("content-type", "application/json")
-            .with_body(r#"[{"type":"error","error_code":1040,"message":"Rate limit exceeded"}]"#)
+            .with_body(r#"{"bookmarks":[{"title":"Missing id"}]}"#)
             .create_async()
             .await;
 
@@ -1308,7 +1465,60 @@ mod tests {
         let result = get_bookmarks_at(&client, &server.url(), &tokens).await;
 
         mock.assert_async().await;
-        assert!(matches!(result, Err(InstapaperError::RateLimited { .. })));
+        assert!(matches!(result, Err(InstapaperError::MalformedResponse(_))));
+    }
+
+    #[test]
+    fn test_deserialize_v2_bookmark_page_with_complete_fields() {
+        let json = r#"{
+            "bookmarks": [
+                {
+                    "id": 12345,
+                    "url": "https://example.com/article",
+                    "title": "An Article",
+                    "description": "The opening lines",
+                    "image": "https://example.com/image.jpg",
+                    "progress": {"percentage": 0.42, "timestamp": 1755000000},
+                    "liked": true,
+                    "archived": false,
+                    "time": 1755000000,
+                    "pubtime": 1705276800,
+                    "author": "Jane Doe",
+                    "folder_id": 99,
+                    "tags": [{"id": 9, "name": "Recipes", "slug": "recipes", "count": 12, "baton": null}],
+                    "private_source": null,
+                    "category": 0,
+                    "future_field": "ignored"
+                }
+            ],
+            "total": 42,
+            "deleted_ids": [1, 2],
+            "extra": {"ignored": true}
+        }"#;
+
+        let page: InstapaperBookmarkPage = serde_json::from_str(json).unwrap();
+        assert_eq!(page.bookmarks.len(), 1);
+        let bookmark = &page.bookmarks[0];
+        assert_eq!(bookmark.id, 12345);
+        assert_eq!(bookmark.url.as_deref(), Some("https://example.com/article"));
+        assert_eq!(bookmark.title.as_deref(), Some("An Article"));
+        assert_eq!(bookmark.description.as_deref(), Some("The opening lines"));
+        assert_eq!(
+            bookmark.image.as_deref(),
+            Some("https://example.com/image.jpg")
+        );
+        let progress = bookmark.progress.as_ref().unwrap();
+        assert_eq!(progress.percentage, 0.42);
+        assert_eq!(progress.timestamp, 1755000000);
+        assert!(bookmark.liked);
+        assert!(!bookmark.archived);
+        assert_eq!(bookmark.time, 1755000000);
+        assert_eq!(bookmark.pubtime, Some(1705276800));
+        assert_eq!(bookmark.author.as_deref(), Some("Jane Doe"));
+        assert_eq!(bookmark.folder_id, Some(99));
+        assert_eq!(bookmark.tags[0].id, 9);
+        assert_eq!(bookmark.tags[0].name, "Recipes");
+        assert_eq!(page.total, 42);
     }
 
     #[tokio::test]
@@ -1420,8 +1630,8 @@ mod tests {
         mock.assert_async().await;
         assert!(result.is_ok());
         let bookmark = result.unwrap();
-        assert_eq!(bookmark.bookmark_id, 999);
-        assert_eq!(bookmark.title, "New Article");
+        assert_eq!(bookmark.id, 999);
+        assert_eq!(bookmark.title.as_deref(), Some("New Article"));
     }
 
     #[tokio::test]
@@ -1507,7 +1717,7 @@ mod tests {
         mock.assert_async().await;
         assert!(result.is_ok());
         let bookmark = result.unwrap();
-        assert_eq!(bookmark.bookmark_id, 1000);
+        assert_eq!(bookmark.id, 1000);
         assert_eq!(bookmark.tags.len(), 2);
         assert_eq!(bookmark.tags[0].name, "Rust");
         assert_eq!(bookmark.tags[1].name, "Programming");

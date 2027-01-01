@@ -17,7 +17,7 @@ pub enum ArticleRendererInput {
     SetTitle(String),
     SetContent(String),
     SetMetadata {
-        url: String,
+        url: Option<String>,
         description: String,
         time: f64,
         tags: Vec<String>,
@@ -113,7 +113,7 @@ impl SimpleComponent for ArticleRenderer {
                 time,
                 tags,
             } => {
-                self.render_metadata(&url, &description, time, &tags);
+                self.render_metadata(url.as_deref(), &description, time, &tags);
             }
         }
     }
@@ -166,14 +166,14 @@ impl ArticleRenderer {
         }
     }
 
-    fn render_metadata(&self, url: &str, description: &str, time: f64, tags: &[String]) {
+    fn render_metadata(&self, url: Option<&str>, description: &str, time: f64, tags: &[String]) {
         // Clear existing metadata
         while let Some(child) = self.metadata_box.first_child() {
             self.metadata_box.remove(&child);
         }
 
         // Extract domain from URL
-        let domain = Self::extract_domain(url);
+        let domain = url.and_then(Self::extract_domain);
 
         // Create metadata row with domain and date
         let metadata_row = gtk::Box::builder()
@@ -715,7 +715,7 @@ mod tests {
 
         // Send SetMetadata message
         tester.send_input(ArticleRendererInput::SetMetadata {
-            url: "https://www.example.com/article".to_string(),
+            url: Some("https://www.example.com/article".to_string()),
             description: "A sample article description".to_string(),
             time: 1234567890.0,
             tags: vec![],
@@ -746,6 +746,29 @@ mod tests {
             desc_label.unwrap().text().as_str(),
             "A sample article description"
         );
+    }
+
+    #[gtk::test]
+    fn test_set_metadata_without_url_hides_domain_but_keeps_other_metadata() {
+        let tester = ComponentTester::<ArticleRenderer>::launch(());
+
+        tester.send_input(ArticleRendererInput::SetMetadata {
+            url: None,
+            description: "No URL description".to_string(),
+            time: 1234567890.0,
+            tags: vec!["Rust".to_string()],
+        });
+        tester.process_events();
+
+        assert!(
+            tester.find_label_by_css_class("article-domain").is_none(),
+            "Missing URL should not render a domain label"
+        );
+        let desc_label = tester
+            .find_label_by_css_class("article-description")
+            .expect("Description label should exist");
+        assert_eq!(desc_label.text().as_str(), "No URL description");
+        assert_eq!(tester.find_all_widgets_by_css_class("pill").len(), 1);
     }
 
     #[test]
@@ -856,7 +879,7 @@ mod tests {
         // Send multiple inputs in sequence
         tester.send_input(ArticleRendererInput::SetTitle("My Article".to_string()));
         tester.send_input(ArticleRendererInput::SetMetadata {
-            url: "https://example.com".to_string(),
+            url: Some("https://example.com".to_string()),
             description: "Description here".to_string(),
             time: 1234567890.0,
             tags: vec![],
@@ -971,7 +994,7 @@ mod tests {
 
         // Metadata should become visible after SetMetadata
         tester.send_input(ArticleRendererInput::SetMetadata {
-            url: "https://test.com".to_string(),
+            url: Some("https://test.com".to_string()),
             description: "Test description".to_string(),
             time: 1234567890.0,
             tags: vec![],
@@ -992,7 +1015,7 @@ mod tests {
         let tester = ComponentTester::<ArticleRenderer>::launch(());
 
         tester.send_input(ArticleRendererInput::SetMetadata {
-            url: "https://www.example.com/article".to_string(),
+            url: Some("https://www.example.com/article".to_string()),
             description: "A sample article description".to_string(),
             time: 1234567890.0,
             tags: vec!["Rust".to_string(), "Programming".to_string()],
@@ -1024,7 +1047,7 @@ mod tests {
         let tester = ComponentTester::<ArticleRenderer>::launch(());
 
         tester.send_input(ArticleRendererInput::SetMetadata {
-            url: "https://www.example.com/article".to_string(),
+            url: Some("https://www.example.com/article".to_string()),
             description: "No tags here".to_string(),
             time: 1234567890.0,
             tags: vec![],

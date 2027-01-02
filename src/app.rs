@@ -20,13 +20,12 @@ use crate::article::{
 use crate::config::{APP_ID, PROFILE};
 use crate::modals::about::AboutDialog;
 use crate::modals::add_bookmark::{AddBookmarkDialog, AddBookmarkOutput};
-use crate::modals::login::{LoginDialog, LoginOutput};
+use crate::modals::login::{LoginDialog, LoginInput, LoginOutput};
 use crate::network::instapaper::{self, InstapaperBookmark, InstapaperError};
 use crate::oauth;
 use crate::persistence::articles::{self, PersistedArticle, PersistedLibrary};
 use crate::persistence::token::{self, Credentials};
 use article_scraper::{FtrConfigEntry, FullTextParser, Readability};
-use auth_protocol::RedeemAuthResponse;
 use std::collections::HashSet;
 use url::Url;
 
@@ -217,14 +216,12 @@ pub(super) struct App {
     library_account_id: Option<i64>,
     toaster: Toaster,
     login_dialog: Option<Controller<LoginDialog>>,
-    pending_login: Option<oauth::PendingAttempt>,
     add_bookmark_dialog: Option<Controller<AddBookmarkDialog>>,
     article_renderer: Controller<ArticleRenderer>,
     tracker: RequestTracker,
     session_id: SessionId,
     login_request: Option<(SessionId, RequestId)>,
     add_bookmark_request: Option<(SessionId, RequestId)>,
-    oauth_request: Option<(SessionId, RequestId)>,
     reconnect_required: bool,
     search_mode: bool,
     search_query: String,
@@ -273,7 +270,7 @@ pub(super) enum AppMsg {
     UpdateSearchQuery(String),
     ClearSearch,
     SetTagFilter(Option<String>),
-    AuthUri(String),
+    AuthUri(oauth::CallbackUri),
 }
 
 #[derive(Debug)]
@@ -300,11 +297,6 @@ pub(super) enum CommandMsg {
         request_id: RequestId,
         item_id: String,
         result: Result<InstapaperBookmark, InstapaperError>,
-    },
-    OAuthCompleted {
-        session: SessionId,
-        request_id: RequestId,
-        result: Result<RedeemAuthResponse, String>,
     },
 }
 
@@ -632,14 +624,12 @@ impl Component for App {
             loading: false,
             toaster: Toaster::default(),
             login_dialog: None,
-            pending_login: None,
             add_bookmark_dialog: None,
             article_renderer,
             tracker,
             session_id,
             login_request: None,
             add_bookmark_request: None,
-            oauth_request: None,
             reconnect_required: false,
             search_mode: false,
             search_query: String::new(),
@@ -663,7 +653,7 @@ impl Component for App {
             let uri_sender = sender.clone();
             glib::timeout_add_local(std::time::Duration::from_millis(50), move || {
                 while let Ok(uri) = receiver.try_recv() {
-                    uri_sender.input(AppMsg::AuthUri(uri));
+                    uri_sender.input(AppMsg::AuthUri(oauth::CallbackUri::new(uri)));
                 }
                 glib::ControlFlow::Continue
             });
@@ -798,8 +788,6 @@ impl Component for App {
                     return;
                 }
                 self.login_request = None;
-                self.pending_login = None;
-                self.login_dialog = None;
                 self.complete_login(credentials, username, sender);
             }
             AppMsg::LoginCancelled {
@@ -811,7 +799,6 @@ impl Component for App {
                 {
                     return;
                 }
-                self.pending_login = None;
                 self.login_request = None;
                 self.login_dialog = None;
             }
@@ -819,8 +806,6 @@ impl Component for App {
                 self.start_new_session();
                 self.login_request = None;
                 self.add_bookmark_request = None;
-                self.oauth_request = None;
-                self.pending_login = None;
                 self.close_login_dialog();
                 self.close_add_bookmark_dialog();
                 let errors =
@@ -1006,48 +991,15 @@ impl Component for App {
                 self.rebuild_article_list();
             }
             AppMsg::AuthUri(uri) => {
-                let Some(pending) = self.pending_login.as_ref() else {
+                if let (Some(dialog), Some(_)) = (&self.login_dialog, self.login_request) {
+                    dialog.emit(LoginInput::AuthUri(uri));
+                } else {
                     let toast = adw::Toast::builder()
                         .title(&gettext("Sign-in callback was not recognized"))
                         .timeout(3)
                         .build();
                     self.toaster.add_toast(toast);
-                    return;
-                };
-                let handoff = match pending.validate_callback(&uri) {
-                    Ok(handoff) => handoff,
-                    Err(_) => {
-                        let toast = adw::Toast::builder()
-                            .title(&gettext("Sign-in callback was rejected"))
-                            .timeout(3)
-                            .build();
-                        self.toaster.add_toast(toast);
-                        return;
-                    }
-                };
-                let pending = self.pending_login.take().expect("pending login");
-                let session = self.session_id;
-                let request_id = self.tracker.next_request();
-                self.oauth_request = Some((session, request_id));
-                sender.oneshot_command(async move {
-                    let client = oauth::client();
-                    let result = match oauth::redeem(
-                        &client,
-                        oauth::broker_url(),
-                        &pending,
-                        handoff,
-                    )
-                    .await
-                    {
-                        Ok(response) => Ok(response),
-                        Err(error) => Err(format!("{}: {}", gettext("Login failed"), error)),
-                    };
-                    CommandMsg::OAuthCompleted {
-                        session,
-                        request_id,
-                        result,
-                    }
-                });
+                }
             }
         }
     }
@@ -1154,32 +1106,11 @@ impl Component for App {
                     }
                 }
             }
-            CommandMsg::OAuthCompleted {
-                session,
-                request_id,
-                result,
-            } => {
-                if self.oauth_request != Some((session, request_id))
-                    || !self.tracker.is_current(session)
-                {
-                    return;
-                }
-                self.oauth_request = None;
-                self.pending_login = None;
-                match result {
-                    Ok(response) => {
-                        let tokens = oauth::tokens_from_response(&response);
-                        let username = response.user.username;
-                        self.complete_login(tokens, username, sender);
-                    }
-                    Err(error) => self.show_toast(error, 5),
-                }
-            }
         }
     }
 
     fn shutdown(&mut self, widgets: &mut Self::Widgets, _output: relm4::Sender<Self::Output>) {
-        self.pending_login = None;
+        self.close_login_dialog();
         let _ = self.persist_articles_cache();
 
         widgets.save_window_size().unwrap();
@@ -1217,14 +1148,12 @@ impl App {
         sender: ComponentSender<Self>,
     ) {
         self.login_request = None;
-        self.pending_login = None;
         self.close_login_dialog();
         match token::save_credentials(&credentials) {
             Ok(()) => {
                 let account_changed = self.account_changed_for_login(&credentials);
                 self.close_add_bookmark_dialog();
                 self.add_bookmark_request = None;
-                self.oauth_request = None;
                 self.start_new_session();
                 if account_changed {
                     self.reset_library_for_account_change();

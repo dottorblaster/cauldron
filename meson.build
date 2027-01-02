@@ -52,11 +52,7 @@ endif
 
 oauth_broker_url = get_option('oauth_broker_url')
 if oauth_broker_url == ''
-  if profile == 'Devel'
-    oauth_broker_url = 'http://localhost:8787'
-  else
-    oauth_broker_url = 'https://cauldron-auth.dottorblaster.it'
-  endif
+  oauth_broker_url = 'https://cauldron-auth.dottorblaster.it'
 endif
 
 consumer_key = get_option('consumer_key')

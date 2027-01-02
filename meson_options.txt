@@ -36,5 +36,5 @@ option(
   'oauth_broker_url',
   type: 'string',
   value: '',
-  description: 'Base URL of the Cauldron OAuth broker. Defaults to the production or development broker for the selected profile.'
+  description: 'Base URL of the Cauldron OAuth broker. Defaults to the production broker; use http://localhost:8787 when testing the local broker.'
 )

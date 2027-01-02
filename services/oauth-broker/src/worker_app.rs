@@ -298,8 +298,10 @@ async fn call_do<T: Serialize>(
     let stub = namespace.get_by_name(attempt_id)?;
     let body = serde_json::to_string(body)?;
     let mut init = RequestInit::new();
+    // Manual prevents redirect following; workerd rejects `redirect: "error"` when
+    // constructing a Request with a body.
     init.with_method(Method::Post)
-        .with_redirect(RequestRedirect::Error)
+        .with_redirect(RequestRedirect::Manual)
         .with_body(Some(JsValue::from_str(&body)));
     init.headers.set("Content-Type", "application/json")?;
     let request = Request::new_with_init(&format!("https://auth-attempt.internal{path}"), &init)?;
@@ -357,7 +359,7 @@ async fn exchange_authorization_code(form: &str) -> Result<RedeemAuthResponse, P
     });
     let mut init = RequestInit::new();
     init.with_method(Method::Post)
-        .with_redirect(RequestRedirect::Error)
+        .with_redirect(RequestRedirect::Manual)
         .with_body(Some(JsValue::from_str(form)));
     init.headers
         .set("Content-Type", "application/x-www-form-urlencoded")

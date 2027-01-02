@@ -183,7 +183,7 @@ pub(super) enum CommandMsg {
         session: SessionId,
         request_id: RequestId,
         item_id: String,
-        result: Result<InstapaperBookmark, InstapaperError>,
+        result: Box<Result<InstapaperBookmark, InstapaperError>>,
     },
 }
 
@@ -787,7 +787,7 @@ impl Component for App {
                             session,
                             request_id,
                             item_id,
-                            result,
+                            result: Box::new(result),
                         }
                     });
                 }
@@ -829,7 +829,7 @@ impl Component for App {
                                 AppMsg::AddBookmarkCompleted {
                                     session,
                                     request_id,
-                                    bookmark,
+                                    bookmark: *bookmark,
                                 }
                             }
                             AddBookmarkOutput::Cancelled => AppMsg::AddBookmarkCancelled {
@@ -1006,7 +1006,7 @@ impl Component for App {
                 if !self.tracker.finish_mutation(session, request_id) {
                     return;
                 }
-                match result {
+                match *result {
                     Ok(_) => {
                         self.apply_archived_bookmark(&item_id);
                         sender.input(AppMsg::RefreshArticles);

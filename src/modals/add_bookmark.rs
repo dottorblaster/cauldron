@@ -34,13 +34,13 @@ pub enum AddBookmarkInput {
 
 #[derive(Debug, Clone)]
 pub enum AddBookmarkOutput {
-    BookmarkAdded(instapaper::InstapaperBookmark),
+    BookmarkAdded(Box<instapaper::InstapaperBookmark>),
     Cancelled,
 }
 
 #[derive(Debug)]
 pub enum AddBookmarkCommandOutput {
-    AddSuccess(instapaper::InstapaperBookmark),
+    AddSuccess(Box<instapaper::InstapaperBookmark>),
     AddFailed(String),
 }
 
@@ -225,7 +225,7 @@ impl Component for AddBookmarkDialog {
                     let result = instapaper::add_bookmark(&client, &tokens, &url, &tags).await;
 
                     match result {
-                        Ok(bookmark) => AddBookmarkCommandOutput::AddSuccess(bookmark),
+                        Ok(bookmark) => AddBookmarkCommandOutput::AddSuccess(Box::new(bookmark)),
                         Err(instapaper::InstapaperError::Authentication { .. }) => {
                             AddBookmarkCommandOutput::AddFailed(gettext(
                                 "Invalid credentials. Please log in again",

@@ -26,9 +26,9 @@ impl SimpleComponent for AboutDialog {
             // Insert your Issues page
             .issue_url("https://github.com/dottorblaster/cauldron/issues")
             // Insert your application name here
-            .application_name(&gettext("Cauldron"))
+            .application_name(gettext("Cauldron"))
             .version(VERSION)
-            .translator_credits(&gettext("translator-credits"))
+            .translator_credits(gettext("translator-credits"))
             .copyright("© 2024 Alessio Biancalana")
             .developers(vec!["Alessio Biancalana"])
             .designers(vec!["Alessio Biancalana"])
@@ -65,10 +65,6 @@ mod tests {
     fn test_init_component() {
         let tester = ComponentTester::<AboutDialog>::launch(());
         tester.process_events();
-
-        // The component should initialize successfully
-        // We can't test much state since AboutDialog has no fields
-        assert!(true, "Component initialized successfully");
     }
 
     #[gtk::test]

@@ -299,7 +299,7 @@ mod tests {
         assert_eq!(tester.model().url, "");
         assert_eq!(tester.model().tags_input, "");
         assert_eq!(tester.model().error_message, None);
-        assert_eq!(tester.model().is_loading, false);
+        assert!(!tester.model().is_loading);
         assert_eq!(tester.model().tokens.access_token, tokens.access_token);
         assert_eq!(
             tester.model().tokens.oauth_token_secret,
@@ -329,7 +329,7 @@ mod tests {
             tester.model().error_message,
             Some(gettext("Please enter a URL"))
         );
-        assert_eq!(tester.model().is_loading, false);
+        assert!(!tester.model().is_loading);
     }
 
     #[gtk::test]
@@ -343,7 +343,7 @@ mod tests {
             tester.model().error_message,
             Some(gettext("URL must start with http:// or https://"))
         );
-        assert_eq!(tester.model().is_loading, false);
+        assert!(!tester.model().is_loading);
     }
 
     #[gtk::test]
@@ -359,7 +359,7 @@ mod tests {
             tester.model().error_message,
             Some(gettext("URL must start with http:// or https://"))
         );
-        assert_eq!(tester.model().is_loading, false);
+        assert!(!tester.model().is_loading);
     }
 
     #[gtk::test]
@@ -375,7 +375,7 @@ mod tests {
         tester.process_events();
 
         // Should set loading state for async operation
-        assert_eq!(tester.model().is_loading, true);
+        assert!(tester.model().is_loading);
         assert_eq!(tester.model().error_message, None);
     }
 
@@ -392,7 +392,7 @@ mod tests {
         tester.process_events();
 
         // Should set loading state for async operation
-        assert_eq!(tester.model().is_loading, true);
+        assert!(tester.model().is_loading);
         assert_eq!(tester.model().error_message, None);
     }
 
@@ -466,7 +466,7 @@ mod tests {
         // Should now trigger async operation
         tester.send_input(AddBookmarkInput::Submit);
         tester.process_events();
-        assert_eq!(tester.model().is_loading, true);
+        assert!(tester.model().is_loading);
         assert_eq!(tester.model().error_message, None);
     }
 
@@ -553,7 +553,7 @@ mod tests {
         let model = tester.model();
         assert_eq!(model.url, "https://example.com/article");
         assert_eq!(model.tags_input, "rust");
-        assert_eq!(model.error_message.as_deref().is_some(), true);
+        assert!(model.error_message.as_deref().is_some());
         drop(model);
         assert!(tester.try_recv_output().is_none());
     }

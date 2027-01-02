@@ -898,7 +898,7 @@ impl Component for App {
                     dialog.emit(LoginInput::AuthUri(uri));
                 } else {
                     let toast = adw::Toast::builder()
-                        .title(&gettext("Sign-in callback was not recognized"))
+                        .title(gettext("Sign-in callback was not recognized"))
                         .timeout(3)
                         .build();
                     self.toaster.add_toast(toast);
@@ -1695,7 +1695,7 @@ mod tests {
 
     #[test]
     fn test_collect_available_tags() {
-        let articles = vec![
+        let articles = [
             make_article(
                 "A",
                 "1",

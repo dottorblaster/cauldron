@@ -86,7 +86,7 @@ pub fn find_descendant_by_type<W: IsA<gtk::Widget>>(widget: &impl IsA<gtk::Widge
     let widget = widget.as_ref();
 
     // Try to downcast this widget
-    if let Some(typed_widget) = widget.clone().dynamic_cast::<W>().ok() {
+    if let Ok(typed_widget) = widget.clone().dynamic_cast::<W>() {
         return Some(typed_widget);
     }
 

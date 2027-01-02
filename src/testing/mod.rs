@@ -525,10 +525,11 @@ where
     {
         loop {
             self.process_events();
-            if {
+            let satisfied = {
                 let model = self.model();
                 predicate(&model)
-            } {
+            };
+            if satisfied {
                 return;
             }
             gtk::glib::MainContext::default().iteration(true);

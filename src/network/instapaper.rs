@@ -127,6 +127,7 @@ pub struct InstapaperUser {
     pub id: i64,
     pub username: String,
     #[serde(default)]
+    #[allow(dead_code)]
     pub premium: Option<bool>,
     #[serde(flatten)]
     #[allow(dead_code)]

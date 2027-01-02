@@ -214,7 +214,7 @@ impl ArticleRenderer {
         }
 
         let date_label = gtk::Label::builder()
-            .label(&format_date_at(time, chrono::Utc::now()))
+            .label(format_date_at(time, chrono::Utc::now()))
             .xalign(0.0)
             .selectable(true)
             .build();
@@ -563,10 +563,10 @@ impl ArticleRenderer {
         let client = image_client()?;
         let response = client.get(url).send()?;
         if !response.status().is_success() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                format!("Image request failed with status {}", response.status()),
-            )
+            return Err(std::io::Error::other(format!(
+                "Image request failed with status {}",
+                response.status()
+            ))
             .into());
         }
 
@@ -649,7 +649,6 @@ pub struct ArticleRendererWidgets {}
 mod tests {
     use super::*;
     use crate::testing::ComponentTester;
-    use gtk::prelude::*;
 
     #[gtk::test]
     fn test_init_component() {

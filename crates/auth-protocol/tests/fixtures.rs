@@ -15,7 +15,7 @@ fn v1_start_request_roundtrips() {
     let request: StartAuthRequest = serde_json::from_str(&json).unwrap();
     assert_eq!(request.protocol_version, PROTOCOL_VERSION);
     assert_eq!(request.build_profile, BuildProfile::Stable);
-    assert_eq!(serde_json::to_string(&request).unwrap().len() > 0, true);
+    assert!(!serde_json::to_string(&request).unwrap().is_empty());
     let value: serde_json::Value =
         serde_json::from_str(&serde_json::to_string(&request).unwrap()).unwrap();
     let original: serde_json::Value = serde_json::from_str(&json).unwrap();

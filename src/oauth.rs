@@ -654,7 +654,7 @@ mod tests {
             "not json".to_string(),
             r#"{"attempt_id":"","launch_url":"https://auth.example.test/v1/auth/authorize","expires_at":1}"#.to_string(),
             format!(r#"{{"attempt_id":"attempt-1","launch_url":"javascript:alert(1)","expires_at":{expires_at}}}"#),
-            format!(r#"{{"attempt_id":"attempt-1","launch_url":"https://auth.example.test/v1/auth/authorize","expires_at":0}}"#),
+            r#"{"attempt_id":"attempt-1","launch_url":"https://auth.example.test/v1/auth/authorize","expires_at":0}"#.to_string(),
         ];
         for body in cases {
             let mut server = Server::new_async().await;

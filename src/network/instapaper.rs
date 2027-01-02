@@ -436,6 +436,27 @@ fn bearer_authorization(tokens: &Credentials) -> Result<HeaderValue, InstapaperE
     Ok(authorization)
 }
 
+async fn post_json<T, R>(
+    client: &Client,
+    url: &str,
+    tokens: &Credentials,
+    payload: &T,
+) -> Result<R, InstapaperError>
+where
+    T: Serialize,
+    R: DeserializeOwned,
+{
+    let authorization = bearer_authorization(tokens)?;
+    let response = client
+        .post(url)
+        .header(AUTHORIZATION, authorization)
+        .header(ACCEPT, "application/json")
+        .json(payload)
+        .send()
+        .await?;
+    parse_json_response(response, chrono::Utc::now()).await
+}
+
 pub fn client() -> Client {
     Client::builder()
         .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECONDS))
@@ -496,13 +517,7 @@ async fn fetch_bookmark_page(
         .send()
         .await?;
 
-    if !response.status().is_success() {
-        return Err(error_from_response(response, chrono::Utc::now()).await);
-    }
-
-    let body = response.text().await.map_err(InstapaperError::Transport)?;
-    serde_json::from_str(&body)
-        .map_err(|error| InstapaperError::MalformedResponse(error.to_string()))
+    parse_json_response(response, chrono::Utc::now()).await
 }
 
 pub async fn archive_bookmark(
@@ -523,18 +538,8 @@ async fn archive_bookmark_at(
         "{}/api/2/bookmarks/{bookmark_id}/move",
         base_url.trim_end_matches('/')
     );
-    let authorization = bearer_authorization(tokens)?;
     let request = MoveBookmarkRequest { section: "archive" };
-
-    let response = client
-        .post(&api_url)
-        .header(AUTHORIZATION, authorization)
-        .header(ACCEPT, "application/json")
-        .json(&request)
-        .send()
-        .await?;
-
-    parse_json_response(response, chrono::Utc::now()).await
+    post_json(client, &api_url, tokens, &request).await
 }
 
 pub async fn add_bookmark(
@@ -554,7 +559,6 @@ pub(crate) async fn add_bookmark_at(
     tags: &[String],
 ) -> Result<InstapaperBookmark, InstapaperError> {
     let api_url = format!("{}/api/2/bookmarks", base_url.trim_end_matches('/'));
-    let authorization = bearer_authorization(tokens)?;
     let request = CreateBookmarkRequest {
         url,
         tags: tags
@@ -564,16 +568,7 @@ pub(crate) async fn add_bookmark_at(
             })
             .collect(),
     };
-
-    let response = client
-        .post(&api_url)
-        .header(AUTHORIZATION, authorization)
-        .header(ACCEPT, "application/json")
-        .json(&request)
-        .send()
-        .await?;
-
-    parse_json_response(response, chrono::Utc::now()).await
+    post_json(client, &api_url, tokens, &request).await
 }
 
 #[cfg(test)]

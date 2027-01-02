@@ -2,13 +2,11 @@ use crate::config::APP_ID;
 use anyhow::{Context, Result};
 use relm4::gtk::glib;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::file::{DataFile, FileAccess};
 
 const ARTICLES_FILE: &str = "articles.json";
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PersistedArticle {
@@ -60,95 +58,19 @@ pub fn articles_path() -> PathBuf {
     path
 }
 
-fn temp_path_for(path: &Path) -> PathBuf {
-    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let file_name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| ARTICLES_FILE.to_string());
-    let temp_name = format!(".{}.tmp.{}.{}", file_name, std::process::id(), counter);
-    match path.parent() {
-        Some(parent) => parent.join(temp_name),
-        None => PathBuf::from(temp_name),
-    }
-}
-
-fn sync_directory(path: &Path) -> Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let directory = File::open(parent).with_context(|| {
-        format!(
-            "Could not open article cache directory {}",
-            parent.display()
-        )
-    })?;
-    directory.sync_all().with_context(|| {
-        format!(
-            "Could not sync article cache directory {}",
-            parent.display()
-        )
-    })
-}
-
-fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent).with_context(|| {
-        format!(
-            "Could not create article cache directory {}",
-            parent.display()
-        )
-    })?;
-
-    let temp_path = temp_path_for(path);
-    let result = (|| -> Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .truncate(true)
-            .open(&temp_path)
-            .with_context(|| {
-                format!(
-                    "Could not create temporary article cache file {}",
-                    temp_path.display()
-                )
-            })?;
-        file.write_all(contents).with_context(|| {
-            format!(
-                "Could not write temporary article cache file {}",
-                temp_path.display()
-            )
-        })?;
-        file.sync_all().with_context(|| {
-            format!(
-                "Could not sync temporary article cache file {}",
-                temp_path.display()
-            )
-        })?;
-        drop(file);
-        fs::rename(&temp_path, path).with_context(|| {
-            format!(
-                "Could not replace article cache file {} with {}",
-                path.display(),
-                temp_path.display()
-            )
-        })?;
-        sync_directory(path)
-    })();
-
-    if result.is_err() {
-        let _ = fs::remove_file(&temp_path);
-    }
-    result
+fn articles_file(path: PathBuf) -> DataFile {
+    DataFile::new(path, "article cache", FileAccess::Default)
 }
 
 #[cfg(test)]
 pub fn save_articles_at(path: &Path, articles: &[PersistedArticle]) -> Result<()> {
     let json = serde_json::to_vec(articles).context("Could not serialize article cache")?;
-    write_atomic(path, &json)
+    articles_file(path.to_path_buf()).write_atomic(&json)
 }
 
 pub fn save_library_at(path: &Path, library: &PersistedLibrary) -> Result<()> {
     let json = serde_json::to_vec(library).context("Could not serialize article cache")?;
-    write_atomic(path, &json)
+    articles_file(path.to_path_buf()).write_atomic(&json)
 }
 
 pub fn save_library(library: &PersistedLibrary) -> Result<()> {
@@ -156,17 +78,9 @@ pub fn save_library(library: &PersistedLibrary) -> Result<()> {
 }
 
 pub fn read_library_at(path: &Path) -> Result<Option<PersistedLibrary>> {
-    let mut file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("Could not open article cache at {}", path.display()));
-        }
+    let Some(contents) = articles_file(path.to_path_buf()).read_to_string()? else {
+        return Ok(None);
     };
-    let mut contents = String::new();
-    file.read_to_string(&mut contents)
-        .with_context(|| format!("Could not read article cache at {}", path.display()))?;
     let cache: CacheFile = serde_json::from_str(&contents)
         .with_context(|| format!("Could not parse article cache at {}", path.display()))?;
     Ok(Some(match cache {
@@ -193,52 +107,8 @@ pub fn read_articles_at(path: &Path) -> Result<Option<Vec<PersistedArticle>>> {
     Ok(read_library_at(path)?.map(|library| library.articles))
 }
 
-fn remove_file_if_exists(path: &Path) -> Result<()> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error)
-            .with_context(|| format!("Could not remove article cache at {}", path.display())),
-    }
-}
-
-fn remove_temp_files(path: &Path) -> Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| ARTICLES_FILE.to_string());
-    let prefix = format!(".{}.tmp.", file_name);
-    let entries = match fs::read_dir(parent) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => {
-            return Err(error).with_context(|| {
-                format!(
-                    "Could not read article cache directory {}",
-                    parent.display()
-                )
-            });
-        }
-    };
-    for entry in entries {
-        let entry = entry.with_context(|| {
-            format!(
-                "Could not read article cache directory {}",
-                parent.display()
-            )
-        })?;
-        let name = entry.file_name();
-        if name.to_string_lossy().starts_with(&prefix) {
-            remove_file_if_exists(&entry.path())?;
-        }
-    }
-    Ok(())
-}
-
 pub fn clear_articles_at(path: &Path) -> Result<()> {
-    remove_file_if_exists(path)?;
-    remove_temp_files(path)
+    articles_file(path.to_path_buf()).clear()
 }
 
 pub fn clear_articles() -> Result<()> {
@@ -248,7 +118,11 @@ pub fn clear_articles() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     struct TempDir {
         path: PathBuf,

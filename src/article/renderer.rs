@@ -341,7 +341,7 @@ impl ArticleRenderer {
         });
     }
 
-    fn create_heading(&self, element: ElementRef, level: u8) -> gtk::Label {
+    fn create_formatted_label(&self, element: ElementRef, css_class: &str) -> gtk::Label {
         let text = self.extract_text_with_formatting(element);
         let label = gtk::Label::builder()
             .label(&text)
@@ -352,23 +352,16 @@ impl ArticleRenderer {
             .build();
 
         Self::attach_link_activation(&label);
-        label.add_css_class(&format!("article-h{}", level));
+        label.add_css_class(css_class);
         label
     }
 
-    fn create_paragraph(&self, element: ElementRef) -> gtk::Label {
-        let text = self.extract_text_with_formatting(element);
-        let label = gtk::Label::builder()
-            .label(&text)
-            .use_markup(true)
-            .wrap(true)
-            .xalign(0.0)
-            .selectable(true)
-            .build();
+    fn create_heading(&self, element: ElementRef, level: u8) -> gtk::Label {
+        self.create_formatted_label(element, &format!("article-h{}", level))
+    }
 
-        Self::attach_link_activation(&label);
-        label.add_css_class("article-text");
-        label
+    fn create_paragraph(&self, element: ElementRef) -> gtk::Label {
+        self.create_formatted_label(element, "article-text")
     }
 
     fn create_code_block(&self, element: ElementRef) -> gtk::Box {

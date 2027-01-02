@@ -1098,11 +1098,7 @@ impl App {
         let Some(new_account_id) = credentials.account_id() else {
             return false;
         };
-        let previous_account_id = self
-            .tokens
-            .as_ref()
-            .and_then(|credentials| credentials.account_id())
-            .or(self.library_account_id);
+        let previous_account_id = self.current_account_id();
         matches!(previous_account_id, Some(old) if old != new_account_id)
     }
 
@@ -1140,11 +1136,7 @@ impl App {
     }
 
     fn apply_verified_account(&mut self, account: VerifiedAccount) {
-        let previous_account_id = self
-            .tokens
-            .as_ref()
-            .and_then(|credentials| credentials.account_id())
-            .or(self.library_account_id);
+        let previous_account_id = self.current_account_id();
         if matches!(previous_account_id, Some(old) if old != account.id) {
             self.clear_library_view();
         }

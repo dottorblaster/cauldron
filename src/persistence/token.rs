@@ -3,13 +3,11 @@ use anyhow::{anyhow, bail, Context, Result};
 use relm4::gtk::glib;
 use serde::de::{self, Deserialize};
 use serde::{Deserialize as DeriveDeserialize, Serialize};
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::file::{DataFile, FileAccess};
 
 const CREDENTIALS_FILE: &str = "tokens.json";
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, PartialEq, Eq, Serialize, DeriveDeserialize)]
 pub struct TokenPair {
@@ -243,23 +241,12 @@ fn storage_is_legacy(contents: &str) -> Result<bool> {
         && (object.contains_key("oauth_token") || object.contains_key("oauth_token_secret")))
 }
 
-fn read_contents(path: &Path) -> Result<Option<String>> {
-    let mut file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("Could not open credentials at {}", path.display()));
-        }
-    };
-    let mut contents = String::new();
-    file.read_to_string(&mut contents)
-        .with_context(|| format!("Could not read credentials at {}", path.display()))?;
-    Ok(Some(contents))
+fn credentials_file(path: PathBuf) -> DataFile {
+    DataFile::new(path, "credentials", FileAccess::OwnerOnly)
 }
 
 pub fn load_credentials_at(path: &Path) -> Result<Option<Credentials>> {
-    let Some(contents) = read_contents(path)? else {
+    let Some(contents) = credentials_file(path.to_path_buf()).read_to_string()? else {
         return Ok(None);
     };
     parse_credentials(&contents)
@@ -269,99 +256,6 @@ pub fn load_credentials_at(path: &Path) -> Result<Option<Credentials>> {
 
 pub fn load_credentials() -> Result<Option<Credentials>> {
     load_credentials_at(&credentials_path())
-}
-
-fn temp_path_for(path: &Path) -> PathBuf {
-    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let file_name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| CREDENTIALS_FILE.to_string());
-    let temp_name = format!(".{}.tmp.{}.{}", file_name, std::process::id(), counter);
-    match path.parent() {
-        Some(parent) => parent.join(temp_name),
-        None => PathBuf::from(temp_name),
-    }
-}
-
-#[cfg(unix)]
-fn owner_only_mode(options: &mut OpenOptions) {
-    use std::os::unix::fs::OpenOptionsExt;
-    options.mode(0o600);
-}
-
-#[cfg(not(unix))]
-fn owner_only_mode(_options: &mut OpenOptions) {}
-
-#[cfg(unix)]
-fn set_owner_only_permissions(file: &File) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    file.set_permissions(fs::Permissions::from_mode(0o600))
-        .context("Could not set owner-only credentials permissions")
-}
-
-#[cfg(not(unix))]
-fn set_owner_only_permissions(_file: &File) -> Result<()> {
-    Ok(())
-}
-
-fn sync_directory(path: &Path) -> Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let directory = File::open(parent)
-        .with_context(|| format!("Could not open credentials directory {}", parent.display()))?;
-    directory
-        .sync_all()
-        .with_context(|| format!("Could not sync credentials directory {}", parent.display()))
-}
-
-fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent).with_context(|| {
-        format!(
-            "Could not create credentials directory {}",
-            parent.display()
-        )
-    })?;
-
-    let temp_path = temp_path_for(path);
-    let result = (|| -> Result<()> {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true).truncate(true);
-        owner_only_mode(&mut options);
-        let mut file = options.open(&temp_path).with_context(|| {
-            format!(
-                "Could not create temporary credentials file {}",
-                temp_path.display()
-            )
-        })?;
-        set_owner_only_permissions(&file)?;
-        file.write_all(contents).with_context(|| {
-            format!(
-                "Could not write temporary credentials file {}",
-                temp_path.display()
-            )
-        })?;
-        file.sync_all().with_context(|| {
-            format!(
-                "Could not sync temporary credentials file {}",
-                temp_path.display()
-            )
-        })?;
-        drop(file);
-        fs::rename(&temp_path, path).with_context(|| {
-            format!(
-                "Could not replace credentials file {} with {}",
-                path.display(),
-                temp_path.display()
-            )
-        })?;
-        sync_directory(path)
-    })();
-
-    if result.is_err() {
-        let _ = fs::remove_file(&temp_path);
-    }
-    result
 }
 
 pub fn save_credentials_at(path: &Path, credentials: &Credentials) -> Result<()> {
@@ -374,7 +268,7 @@ pub fn save_credentials_at(path: &Path, credentials: &Credentials) -> Result<()>
         .filter(|secret| !secret.is_empty());
     normalized.username = normalized.username.filter(|username| !username.is_empty());
     let json = serde_json::to_vec(&normalized).context("Could not serialize credentials")?;
-    write_atomic(path, &json)
+    credentials_file(path.to_path_buf()).write_atomic(&json)
 }
 
 pub fn save_credentials(credentials: &Credentials) -> Result<()> {
@@ -382,7 +276,7 @@ pub fn save_credentials(credentials: &Credentials) -> Result<()> {
 }
 
 pub fn migrate_legacy_credentials_at(path: &Path) -> Result<Option<Credentials>> {
-    let Some(contents) = read_contents(path)? else {
+    let Some(contents) = credentials_file(path.to_path_buf()).read_to_string()? else {
         return Ok(None);
     };
     let legacy = storage_is_legacy(&contents)
@@ -399,46 +293,8 @@ pub fn migrate_legacy_credentials() -> Result<Option<Credentials>> {
     migrate_legacy_credentials_at(&credentials_path())
 }
 
-fn remove_file_if_exists(path: &Path) -> Result<()> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error)
-            .with_context(|| format!("Could not remove credentials file {}", path.display())),
-    }
-}
-
-fn remove_temp_files(path: &Path) -> Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| CREDENTIALS_FILE.to_string());
-    let prefix = format!(".{}.tmp.", file_name);
-    let entries = match fs::read_dir(parent) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => {
-            return Err(error).with_context(|| {
-                format!("Could not read credentials directory {}", parent.display())
-            });
-        }
-    };
-    for entry in entries {
-        let entry = entry.with_context(|| {
-            format!("Could not read credentials directory {}", parent.display())
-        })?;
-        let name = entry.file_name();
-        if name.to_string_lossy().starts_with(&prefix) {
-            remove_file_if_exists(&entry.path())?;
-        }
-    }
-    Ok(())
-}
-
 pub fn clear_credentials_at(path: &Path) -> Result<()> {
-    remove_file_if_exists(path)?;
-    remove_temp_files(path)
+    credentials_file(path.to_path_buf()).clear()
 }
 
 pub fn clear_credentials() -> Result<()> {
@@ -448,7 +304,11 @@ pub fn clear_credentials() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     struct TempDir {
         path: PathBuf,

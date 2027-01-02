@@ -3,9 +3,7 @@ use html_escape::encode_text;
 use relm4::{adw, gtk, ComponentParts, ComponentSender, SimpleComponent};
 use scraper::{ElementRef, Html, Node, Selector};
 
-use gettextrs::{gettext, ngettext};
-
-use super::parse_supported_url;
+use super::{format_date_at, parse_supported_url};
 
 pub struct ArticleRenderer {
     content_box: gtk::Box,
@@ -216,7 +214,7 @@ impl ArticleRenderer {
         }
 
         let date_label = gtk::Label::builder()
-            .label(&Self::format_date(time))
+            .label(&format_date_at(time, chrono::Utc::now()))
             .xalign(0.0)
             .selectable(true)
             .build();
@@ -266,41 +264,6 @@ impl ArticleRenderer {
             }
         }
         None
-    }
-
-    fn format_date(time: f64) -> String {
-        use chrono::DateTime;
-
-        if time == 0.0 {
-            return gettext("Unknown date");
-        }
-
-        let timestamp = time as i64;
-        let datetime = DateTime::from_timestamp(timestamp, 0);
-
-        match datetime {
-            Some(dt) => {
-                let now = chrono::Utc::now();
-                let duration = now.signed_duration_since(dt);
-
-                if duration.num_days() == 0 {
-                    gettext("Today")
-                } else if duration.num_days() == 1 {
-                    gettext("Yesterday")
-                } else if duration.num_days() < 7 {
-                    let days = duration.num_days();
-                    ngettext("{} day ago", "{} days ago", days as u32)
-                        .replace("{}", &days.to_string())
-                } else if duration.num_weeks() < 4 {
-                    let weeks = duration.num_weeks();
-                    ngettext("{} week ago", "{} weeks ago", weeks as u32)
-                        .replace("{}", &weeks.to_string())
-                } else {
-                    dt.format("%B %d, %Y").to_string()
-                }
-            }
-            None => gettext("Unknown date"),
-        }
     }
 
     fn clear_content(&self) {
@@ -818,36 +781,36 @@ mod tests {
         assert_eq!(domain, Some("blog.example.com".to_string()));
     }
 
+    fn fixed_now() -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap()
+    }
+
     #[test]
     fn test_format_date_zero() {
         // Test with zero timestamp
-        let formatted = ArticleRenderer::format_date(0.0);
+        let formatted = format_date_at(0.0, fixed_now());
         assert_eq!(formatted, "Unknown date");
     }
 
     #[test]
     fn test_format_date_recent() {
-        use chrono::Utc;
-
-        // Test with a timestamp from 2 days ago
-        let now = Utc::now();
+        // Test with a timestamp from 2 days before a fixed clock
+        let now = fixed_now();
         let two_days_ago = now - chrono::Duration::days(2);
         let timestamp = two_days_ago.timestamp() as f64;
 
-        let formatted = ArticleRenderer::format_date(timestamp);
+        let formatted = format_date_at(timestamp, now);
         assert_eq!(formatted, "2 days ago");
     }
 
     #[test]
     fn test_format_date_weeks() {
-        use chrono::Utc;
-
-        // Test with a timestamp from 2 weeks ago
-        let now = Utc::now();
+        // Test with a timestamp from 2 weeks before a fixed clock
+        let now = fixed_now();
         let two_weeks_ago = now - chrono::Duration::weeks(2);
         let timestamp = two_weeks_ago.timestamp() as f64;
 
-        let formatted = ArticleRenderer::format_date(timestamp);
+        let formatted = format_date_at(timestamp, now);
         assert_eq!(formatted, "2 weeks ago");
     }
 
@@ -856,7 +819,7 @@ mod tests {
         // Test with a very old timestamp (January 1, 2020)
         let timestamp = 1577836800.0; // 2020-01-01 00:00:00 UTC
 
-        let formatted = ArticleRenderer::format_date(timestamp);
+        let formatted = format_date_at(timestamp, fixed_now());
         // Should be in "Month Day, Year" format
         assert!(formatted.contains("2020"));
         assert!(formatted.contains("January") || formatted.contains("Jan"));

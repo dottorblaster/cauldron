@@ -284,24 +284,9 @@ mod tests {
     use super::*;
     use crate::testing::ComponentTester;
     use mockito::Server;
-    use std::time::{Duration, Instant};
 
     fn mock_tokens() -> Credentials {
         Credentials::new("test_token").with_legacy_secret("test_secret")
-    }
-
-    fn wait_for_output(tester: &ComponentTester<AddBookmarkDialog>) -> AddBookmarkOutput {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            tester.process_events();
-            while let Some(output) = tester.try_recv_output() {
-                if matches!(output, AddBookmarkOutput::BookmarkAdded(_)) {
-                    return output;
-                }
-            }
-            assert!(Instant::now() < deadline, "timed out waiting for output");
-            std::thread::sleep(Duration::from_millis(10));
-        }
     }
 
     #[gtk::test]
@@ -527,7 +512,8 @@ mod tests {
         ));
         tester.send_input(AddBookmarkInput::SetTags("changed".to_string()));
 
-        let output = wait_for_output(&tester);
+        let output =
+            tester.wait_for_output(|output| matches!(output, AddBookmarkOutput::BookmarkAdded(_)));
         mock.assert();
         match output {
             AddBookmarkOutput::BookmarkAdded(bookmark) => {
@@ -561,19 +547,7 @@ mod tests {
         tester.send_input(AddBookmarkInput::SetTags("rust".to_string()));
         tester.send_input(AddBookmarkInput::Submit);
 
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            tester.process_events();
-            let (loading, error) = {
-                let model = tester.model();
-                (model.is_loading, model.error_message.clone())
-            };
-            if !loading && error.is_some() {
-                break;
-            }
-            assert!(Instant::now() < deadline, "timed out waiting for failure");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        tester.wait_until(|model| !model.is_loading && model.error_message.is_some());
 
         mock.assert();
         let model = tester.model();

@@ -3,6 +3,7 @@ use reqwest::{Client, Method, Response, StatusCode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::persistence::token::Credentials;
@@ -228,10 +229,13 @@ struct MoveBookmarkRequest<'a> {
     section: &'a str,
 }
 
+type Clock = Arc<dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct InstapaperClient {
     client: Client,
     base_url: String,
+    now: Clock,
 }
 
 impl Default for InstapaperClient {
@@ -258,7 +262,17 @@ impl InstapaperClient {
         Self {
             client,
             base_url: base_url.into(),
+            now: Arc::new(chrono::Utc::now),
         }
+    }
+
+    #[cfg(test)]
+    fn with_now(
+        mut self,
+        now: impl Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync + 'static,
+    ) -> Self {
+        self.now = Arc::new(now);
+        self
     }
 
     fn endpoint(&self, path: &str) -> String {
@@ -295,7 +309,7 @@ impl InstapaperClient {
         request: reqwest::RequestBuilder,
     ) -> Result<T, InstapaperError> {
         let response = request.send().await.map_err(InstapaperError::Transport)?;
-        parse_json_response(response).await
+        parse_json_response(response, (self.now)()).await
     }
 
     pub async fn get_current_user(
@@ -316,10 +330,6 @@ fn parse_error_message(body: &str) -> Option<String> {
         .ok()
         .and_then(|envelope| envelope.error.message)
         .filter(|message| !message.is_empty())
-}
-
-fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
-    parse_retry_after_at(headers, chrono::Utc::now())
 }
 
 fn parse_retry_after_at(
@@ -382,9 +392,12 @@ fn map_status(
     }
 }
 
-async fn error_from_response(response: Response) -> InstapaperError {
+async fn error_from_response(
+    response: Response,
+    now: chrono::DateTime<chrono::Utc>,
+) -> InstapaperError {
     let status = response.status();
-    let retry_after = parse_retry_after(response.headers());
+    let retry_after = parse_retry_after_at(response.headers(), now);
     let message = match response.text().await {
         Ok(body) => parse_error_message(&body),
         Err(_) => None,
@@ -394,9 +407,10 @@ async fn error_from_response(response: Response) -> InstapaperError {
 
 async fn parse_json_response<T: DeserializeOwned>(
     response: Response,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> Result<T, InstapaperError> {
     if !response.status().is_success() {
-        return Err(error_from_response(response).await);
+        return Err(error_from_response(response, now).await);
     }
     let body = response.text().await.map_err(InstapaperError::Transport)?;
     serde_json::from_str(&body)
@@ -474,7 +488,7 @@ async fn fetch_bookmark_page(
         .await?;
 
     if !response.status().is_success() {
-        return Err(error_from_response(response).await);
+        return Err(error_from_response(response, chrono::Utc::now()).await);
     }
 
     let body = response.text().await.map_err(InstapaperError::Transport)?;
@@ -511,7 +525,7 @@ async fn archive_bookmark_at(
         .send()
         .await?;
 
-    parse_json_response(response).await
+    parse_json_response(response, chrono::Utc::now()).await
 }
 
 pub async fn add_bookmark(
@@ -550,7 +564,7 @@ pub(crate) async fn add_bookmark_at(
         .send()
         .await?;
 
-    parse_json_response(response).await
+    parse_json_response(response, chrono::Utc::now()).await
 }
 
 #[cfg(test)]
@@ -660,17 +674,10 @@ mod tests {
 
     #[tokio::test]
     async fn current_user_times_out() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            if let Ok((_stream, _)) = listener.accept() {
-                std::thread::sleep(Duration::from_millis(300));
-            }
-        });
-
-        let client =
-            InstapaperClient::with_timeout(format!("http://{address}"), Duration::from_millis(50));
+        let server = crate::testing::StalledTcpServer::start();
+        let client = InstapaperClient::with_timeout(server.url(), Duration::from_millis(50));
         let error = client.get_current_user("secret-token").await.unwrap_err();
+        drop(server);
 
         assert!(matches!(
             error,
@@ -917,7 +924,10 @@ mod tests {
     #[tokio::test]
     async fn rate_limit_accepts_http_date_retry_after() {
         let mut server = Server::new_async().await;
-        let retry_at = (chrono::Utc::now() + chrono::Duration::minutes(2))
+        let now = chrono::DateTime::parse_from_rfc2822("Wed, 21 Oct 2015 07:26:00 GMT")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let retry_at = (now + chrono::Duration::minutes(2))
             .format("%a, %d %b %Y %H:%M:%S GMT")
             .to_string();
         let mock = server
@@ -927,15 +937,13 @@ mod tests {
             .create_async()
             .await;
 
-        let client = InstapaperClient::with_base_url(server.url());
+        let client = InstapaperClient::with_base_url(server.url()).with_now(move || now);
         let error = client.get_current_user("secret-token").await.unwrap_err();
 
         mock.assert_async().await;
         match error {
             InstapaperError::RateLimited { retry_after, .. } => {
-                let retry_after = retry_after.expect("retry-after duration");
-                assert!(retry_after > Duration::ZERO);
-                assert!(retry_after <= Duration::from_secs(120));
+                assert_eq!(retry_after, Some(Duration::from_secs(120)));
             }
             other => panic!("unexpected error: {other:?}"),
         }

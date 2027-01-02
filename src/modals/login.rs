@@ -471,7 +471,6 @@ mod tests {
     use super::*;
     use crate::testing::ComponentTester;
     use mockito::Server;
-    use std::time::{Duration, Instant};
 
     const NOW: u64 = 1_800_000_000;
 
@@ -489,21 +488,6 @@ mod tests {
             now,
         });
         tester.process_events();
-    }
-
-    fn wait_until<F>(tester: &ComponentTester<LoginDialog>, predicate: F)
-    where
-        F: Fn(&LoginDialog) -> bool,
-    {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            tester.process_events();
-            if predicate(&tester.model()) {
-                return;
-            }
-            assert!(Instant::now() < deadline, "timed out waiting for state");
-            std::thread::sleep(Duration::from_millis(10));
-        }
     }
 
     fn start_mock(server: &mut Server) -> mockito::Mock {
@@ -554,7 +538,7 @@ mod tests {
         let tester = ComponentTester::<LoginDialog>::launch(());
         configure(&tester, &server.url(), BuildProfile::Stable, true, NOW);
         tester.send_input(LoginInput::Start);
-        wait_until(&tester, |model| model.status == LoginStatus::Waiting);
+        tester.wait_until(|model| model.status == LoginStatus::Waiting);
 
         start.assert();
         assert_eq!(
@@ -585,7 +569,7 @@ mod tests {
         let tester = ComponentTester::<LoginDialog>::launch(());
         configure(&tester, &server.url(), BuildProfile::Stable, false, NOW);
         tester.send_input(LoginInput::Start);
-        wait_until(&tester, |model| model.status == LoginStatus::Failed);
+        tester.wait_until(|model| model.status == LoginStatus::Failed);
         assert!(tester.model().pending.is_none());
         assert!(tester
             .model()
@@ -596,7 +580,7 @@ mod tests {
 
         configure(&tester, &server.url(), BuildProfile::Stable, true, NOW);
         tester.send_input(LoginInput::Start);
-        wait_until(&tester, |model| model.status == LoginStatus::Waiting);
+        tester.wait_until(|model| model.status == LoginStatus::Waiting);
         start.assert();
     }
 
@@ -608,10 +592,10 @@ mod tests {
         let tester = ComponentTester::<LoginDialog>::launch(());
         configure(&tester, &server.url(), BuildProfile::Stable, true, NOW);
         tester.send_input(LoginInput::Start);
-        wait_until(&tester, |model| model.status == LoginStatus::Waiting);
+        tester.wait_until(|model| model.status == LoginStatus::Waiting);
 
         tester.send_input(LoginInput::AuthUri(handoff_uri("handoff-token")));
-        wait_until(&tester, |model| model.terminal);
+        tester.wait_until(|model| model.terminal);
         tester.process_events();
 
         let output = tester.try_recv_output();
@@ -640,7 +624,7 @@ mod tests {
         let tester = ComponentTester::<LoginDialog>::launch(());
         configure(&tester, &server.url(), BuildProfile::Stable, true, NOW);
         tester.send_input(LoginInput::Start);
-        wait_until(&tester, |model| model.status == LoginStatus::Waiting);
+        tester.wait_until(|model| model.status == LoginStatus::Waiting);
 
         tester.send_input(LoginInput::Cancel);
         tester.process_events();
@@ -668,7 +652,7 @@ mod tests {
         let tester = ComponentTester::<LoginDialog>::launch(());
         configure(&tester, &server.url(), BuildProfile::Stable, true, NOW);
         tester.send_input(LoginInput::Start);
-        wait_until(&tester, |model| model.status == LoginStatus::Waiting);
+        tester.wait_until(|model| model.status == LoginStatus::Waiting);
 
         tester.send_input(LoginInput::AuthUri(CallbackUri::new(
             "it.dottorblaster.cauldron.devel://oauth/complete?handoff=wrong",
@@ -679,7 +663,7 @@ mod tests {
         assert!(tester.model().error_message.is_some());
 
         tester.send_input(LoginInput::AuthUri(handoff_uri("right-handoff")));
-        wait_until(&tester, |model| model.terminal);
+        tester.wait_until(|model| model.terminal);
         tester.process_events();
         assert!(matches!(
             tester.try_recv_output(),
@@ -705,11 +689,11 @@ mod tests {
         let tester = ComponentTester::<LoginDialog>::launch(());
         configure(&tester, &server.url(), BuildProfile::Stable, true, NOW);
         tester.send_input(LoginInput::Start);
-        wait_until(&tester, |model| model.status == LoginStatus::Waiting);
+        tester.wait_until(|model| model.status == LoginStatus::Waiting);
 
         tester.send_input(LoginInput::AuthUri(handoff_uri("handoff-token")));
         tester.send_input(LoginInput::AuthUri(handoff_uri("handoff-token")));
-        wait_until(&tester, |model| model.terminal);
+        tester.wait_until(|model| model.terminal);
         tester.process_events();
 
         assert!(matches!(
@@ -731,7 +715,7 @@ mod tests {
         let tester = ComponentTester::<LoginDialog>::launch(());
         configure(&tester, &server.url(), BuildProfile::Stable, true, NOW);
         tester.send_input(LoginInput::Start);
-        wait_until(&tester, |model| model.status == LoginStatus::Waiting);
+        tester.wait_until(|model| model.status == LoginStatus::Waiting);
 
         configure(
             &tester,
@@ -761,7 +745,7 @@ mod tests {
         let tester = ComponentTester::<LoginDialog>::launch(());
         configure(&tester, &server.url(), BuildProfile::Stable, true, NOW);
         tester.send_input(LoginInput::Start);
-        wait_until(&tester, |model| model.status == LoginStatus::Waiting);
+        tester.wait_until(|model| model.status == LoginStatus::Waiting);
         let generation = tester.model().generation;
 
         configure(
@@ -820,9 +804,9 @@ mod tests {
         let tester = ComponentTester::<LoginDialog>::launch(());
         configure(&tester, &server.url(), BuildProfile::Stable, true, NOW);
         tester.send_input(LoginInput::Start);
-        wait_until(&tester, |model| model.status == LoginStatus::Waiting);
+        tester.wait_until(|model| model.status == LoginStatus::Waiting);
         tester.send_input(LoginInput::AuthUri(handoff_uri("handoff-token")));
-        wait_until(&tester, |model| model.status == LoginStatus::Failed);
+        tester.wait_until(|model| model.status == LoginStatus::Failed);
         assert!(tester.model().pending.is_none());
         assert!(tester
             .model()
@@ -833,7 +817,7 @@ mod tests {
         assert!(tester.try_recv_output().is_none());
 
         tester.send_input(LoginInput::Start);
-        wait_until(&tester, |model| model.status == LoginStatus::Waiting);
+        tester.wait_until(|model| model.status == LoginStatus::Waiting);
         start.assert();
         redeem.assert();
     }

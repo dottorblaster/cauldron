@@ -1,4 +1,7 @@
+mod date;
 pub mod renderer;
+
+pub(crate) use date::format_date_at;
 
 use gettextrs::gettext;
 use relm4::adw;
@@ -22,38 +25,12 @@ pub struct Article {
 }
 
 impl Article {
+    fn format_date_at(&self, now: chrono::DateTime<chrono::Utc>) -> String {
+        format_date_at(self.time, now)
+    }
+
     fn format_date(&self) -> String {
-        if self.time == 0.0 {
-            return String::from("Unknown date");
-        }
-
-        let timestamp = self.time as i64;
-        let datetime = chrono::DateTime::from_timestamp(timestamp, 0);
-
-        match datetime {
-            Some(dt) => {
-                let now = chrono::Utc::now();
-                let duration = now.signed_duration_since(dt);
-
-                if duration.num_days() == 0 {
-                    String::from("Today")
-                } else if duration.num_days() == 1 {
-                    String::from("Yesterday")
-                } else if duration.num_days() < 7 {
-                    format!("{} days ago", duration.num_days())
-                } else if duration.num_weeks() < 4 {
-                    let weeks = duration.num_weeks();
-                    if weeks == 1 {
-                        String::from("1 week ago")
-                    } else {
-                        format!("{} weeks ago", weeks)
-                    }
-                } else {
-                    dt.format("%b %d, %Y").to_string()
-                }
-            }
-            None => String::from("Unknown date"),
-        }
+        self.format_date_at(chrono::Utc::now())
     }
 
     fn truncated_description(&self) -> String {
@@ -385,6 +362,7 @@ mod tests {
 
     #[test]
     fn test_format_date() {
+        let now = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
         let unknown = Article {
             title: "Test".to_string(),
             uri: Some("https://example.com/1".to_string()),
@@ -393,9 +371,9 @@ mod tests {
             time: 0.0,
             tags: vec![],
         };
-        assert_eq!(unknown.format_date(), "Unknown date");
+        assert_eq!(unknown.format_date_at(now), "Unknown date");
 
-        let recent_time = chrono::Utc::now().timestamp() as f64;
+        let recent_time = (now - chrono::Duration::hours(2)).timestamp() as f64;
         let recent = Article {
             title: "Test".to_string(),
             uri: Some("https://example.com/1".to_string()),
@@ -404,7 +382,7 @@ mod tests {
             time: recent_time,
             tags: vec![],
         };
-        assert_eq!(recent.format_date(), "Today");
+        assert_eq!(recent.format_date_at(now), "Today");
     }
 
     #[test]

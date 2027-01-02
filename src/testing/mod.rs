@@ -62,6 +62,47 @@ use std::time::Duration;
 
 pub mod widget_inspection;
 
+/// A TCP server that accepts one connection and holds it open until dropped.
+///
+/// Tests use this to wait for a client timeout without sleeping for an
+/// arbitrary duration: the connection stays alive until the test releases it.
+pub struct StalledTcpServer {
+    url: String,
+    release: Option<std::sync::mpsc::Sender<()>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl StalledTcpServer {
+    pub fn start() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind stalled TCP server");
+        let address = listener.local_addr().expect("stalled TCP server address");
+        let (release, released) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                let _ = released.recv();
+            }
+        });
+        Self {
+            url: format!("http://{address}"),
+            release: Some(release),
+            handle: Some(handle),
+        }
+    }
+
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+}
+
+impl Drop for StalledTcpServer {
+    fn drop(&mut self) {
+        self.release.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// A test helper for testing factory components in isolation.
 ///
 /// `FactoryComponentTester` provides a convenient API for:
@@ -472,6 +513,45 @@ where
     /// Note: Call `process_events()` first to ensure pending messages are processed.
     pub fn try_recv_output(&self) -> Option<C::Output> {
         self.output_receiver.try_recv().ok()
+    }
+
+    /// Waits until the component's model satisfies `predicate`.
+    ///
+    /// The main context blocks until work arrives instead of polling with a
+    /// deadline and sleep.
+    pub fn wait_until<F>(&self, predicate: F)
+    where
+        F: Fn(&C) -> bool,
+    {
+        loop {
+            self.process_events();
+            if {
+                let model = self.model();
+                predicate(&model)
+            } {
+                return;
+            }
+            gtk::glib::MainContext::default().iteration(true);
+        }
+    }
+
+    /// Waits until an output matching `predicate` is emitted.
+    ///
+    /// Non-matching outputs are consumed, mirroring a test that only cares
+    /// about one terminal output.
+    pub fn wait_for_output<F>(&self, predicate: F) -> C::Output
+    where
+        F: Fn(&C::Output) -> bool,
+    {
+        loop {
+            self.process_events();
+            while let Some(output) = self.try_recv_output() {
+                if predicate(&output) {
+                    return output;
+                }
+            }
+            gtk::glib::MainContext::default().iteration(true);
+        }
     }
 
     /// Receives an output message, blocking for up to the specified duration.

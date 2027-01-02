@@ -389,7 +389,9 @@ mod tests {
     use super::*;
     use auth_protocol::ErrorCode;
     use mockito::Server;
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::time::Duration;
+
+    const FUTURE_EXPIRY: u64 = 4_102_444_800;
 
     fn test_pending() -> PendingAttempt {
         PendingAttempt::new(
@@ -397,14 +399,6 @@ mod tests {
             "verifier-value".to_string(),
             BuildProfile::Stable,
         )
-    }
-
-    fn future_expiry() -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-            + 600
     }
 
     #[test]
@@ -584,7 +578,7 @@ mod tests {
     #[tokio::test]
     async fn start_login_success() {
         let mut server = Server::new_async().await;
-        let expires_at = future_expiry();
+        let expires_at = FUTURE_EXPIRY;
         let mock = server
             .mock("POST", "/v1/auth/start")
             .match_header("content-type", "application/json")
@@ -610,7 +604,7 @@ mod tests {
     #[tokio::test]
     async fn start_login_for_uses_requested_profile_and_generates_new_verifier() {
         let mut server = Server::new_async().await;
-        let expires_at = future_expiry();
+        let expires_at = FUTURE_EXPIRY;
         let mock = server
             .mock("POST", "/v1/auth/start")
             .match_body(mockito::Matcher::Regex(
@@ -655,7 +649,7 @@ mod tests {
 
     #[tokio::test]
     async fn start_login_rejects_malformed_success() {
-        let expires_at = future_expiry();
+        let expires_at = FUTURE_EXPIRY;
         let cases = [
             "not json".to_string(),
             r#"{"attempt_id":"","launch_url":"https://auth.example.test/v1/auth/authorize","expires_at":1}"#.to_string(),
@@ -788,13 +782,7 @@ mod tests {
 
     #[tokio::test]
     async fn redeem_times_out() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            if let Ok((_stream, _)) = listener.accept() {
-                std::thread::sleep(Duration::from_millis(300));
-            }
-        });
+        let server = crate::testing::StalledTcpServer::start();
         let client = Client::builder()
             .timeout(Duration::from_millis(50))
             .redirect(reqwest::redirect::Policy::none())
@@ -802,12 +790,13 @@ mod tests {
             .unwrap();
         let error = redeem(
             &client,
-            &format!("http://{address}"),
+            server.url(),
             &test_pending(),
             "handoff".to_string(),
         )
         .await
         .unwrap_err();
+        drop(server);
         assert!(matches!(error, OAuthError::Network));
     }
 }

@@ -5,6 +5,8 @@ use scraper::{ElementRef, Html, Node, Selector};
 
 use gettextrs::{gettext, ngettext};
 
+use super::parse_supported_url;
+
 pub struct ArticleRenderer {
     content_box: gtk::Box,
     title_label: gtk::Label,
@@ -16,6 +18,8 @@ pub struct ArticleRenderer {
 pub enum ArticleRendererInput {
     SetTitle(String),
     SetContent(String),
+    ClearContent,
+    SetError(String),
     SetMetadata {
         url: Option<String>,
         description: String,
@@ -105,6 +109,22 @@ impl SimpleComponent for ArticleRenderer {
             }
             ArticleRendererInput::SetContent(html) => {
                 self.render_html(&html);
+                self.vadjustment.set_value(0.0);
+            }
+            ArticleRendererInput::ClearContent => {
+                self.clear_content();
+                self.vadjustment.set_value(0.0);
+            }
+            ArticleRendererInput::SetError(message) => {
+                self.clear_content();
+                let label = gtk::Label::builder()
+                    .label(&message)
+                    .wrap(true)
+                    .xalign(0.0)
+                    .selectable(true)
+                    .build();
+                label.add_css_class("article-error");
+                self.content_box.append(&label);
                 self.vadjustment.set_value(0.0);
             }
             ArticleRendererInput::SetMetadata {
@@ -283,30 +303,20 @@ impl ArticleRenderer {
         }
     }
 
-    fn render_html(&self, html: &str) {
+    fn clear_content(&self) {
         while let Some(child) = self.content_box.first_child() {
             self.content_box.remove(&child);
         }
+    }
 
-        eprintln!(
-            "Rendering HTML (first 500 chars): {}",
-            &html.chars().take(500).collect::<String>()
-        );
+    fn render_html(&self, html: &str) {
+        self.clear_content();
+        if html.trim().is_empty() {
+            return;
+        }
 
         let document = Html::parse_document(html);
-
         self.process_elements(&document);
-
-        let child_count = self.content_box.observe_children().n_items();
-        eprintln!("Content box now has {} children", child_count);
-
-        if child_count == 0 {
-            let debug_label = gtk::Label::new(Some(
-                "Debug: No content rendered. Check terminal for HTML output.",
-            ));
-            debug_label.set_wrap(true);
-            self.content_box.append(&debug_label);
-        }
     }
 
     fn process_elements(&self, document: &Html) {
@@ -359,6 +369,15 @@ impl ArticleRenderer {
         }
     }
 
+    fn attach_link_activation(label: &gtk::Label) {
+        label.connect_activate_link(|_, uri| {
+            if let Some(url) = parse_supported_url(uri) {
+                let _ = open::that(url.as_str());
+            }
+            gtk::glib::Propagation::Stop
+        });
+    }
+
     fn create_heading(&self, element: ElementRef, level: u8) -> gtk::Label {
         let text = self.extract_text_with_formatting(element);
         let label = gtk::Label::builder()
@@ -369,6 +388,7 @@ impl ArticleRenderer {
             .selectable(true)
             .build();
 
+        Self::attach_link_activation(&label);
         label.add_css_class(&format!("article-h{}", level));
         label
     }
@@ -383,6 +403,7 @@ impl ArticleRenderer {
             .selectable(true)
             .build();
 
+        Self::attach_link_activation(&label);
         label.add_css_class("article-text");
         label
     }
@@ -461,6 +482,7 @@ impl ArticleRenderer {
                 .selectable(true)
                 .build();
 
+            Self::attach_link_activation(&content);
             content.add_css_class("article-text");
 
             item_box.append(&content);
@@ -571,15 +593,21 @@ impl ArticleRenderer {
     fn download_image_bytes(
         url: &str,
     ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
-        eprintln!("Loading image from: {}", url);
+        let url = parse_supported_url(url).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "Unsupported image URL")
+        })?;
 
         let client = image_client()?;
-
         let response = client.get(url).send()?;
-        eprintln!("Got response with status: {}", response.status());
+        if !response.status().is_success() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                format!("Image request failed with status {}", response.status()),
+            )
+            .into());
+        }
 
         let bytes = response.bytes()?;
-        eprintln!("Downloaded {} bytes", bytes.len());
 
         Ok(bytes.to_vec())
     }
@@ -1058,6 +1086,117 @@ mod tests {
             tester.find_all_widgets_by_css_class("pill").is_empty(),
             "No pills should be rendered when there are no tags"
         );
+    }
+
+    #[gtk::test]
+    fn test_set_error_replaces_existing_content() {
+        let tester = ComponentTester::<ArticleRenderer>::launch(());
+
+        tester.send_input(ArticleRendererInput::SetContent(
+            "<p>Old article body</p>".to_string(),
+        ));
+        tester.process_events();
+        assert!(!tester
+            .find_all_widgets_by_css_class("article-text")
+            .is_empty());
+
+        tester.send_input(ArticleRendererInput::SetError(
+            "Could not load content".to_string(),
+        ));
+        tester.process_events();
+
+        assert!(tester
+            .find_all_widgets_by_css_class("article-text")
+            .is_empty());
+        let error_label = tester
+            .find_label_by_css_class("article-error")
+            .expect("Error label should be rendered");
+        assert_eq!(error_label.text(), "Could not load content");
+    }
+
+    #[gtk::test]
+    fn test_clear_content_removes_rendered_article() {
+        let tester = ComponentTester::<ArticleRenderer>::launch(());
+
+        tester.send_input(ArticleRendererInput::SetContent(
+            "<h1>Heading</h1><p>Paragraph</p>".to_string(),
+        ));
+        tester.process_events();
+        assert!(!tester
+            .find_all_widgets_by_css_class("article-h1")
+            .is_empty());
+
+        tester.send_input(ArticleRendererInput::ClearContent);
+        tester.process_events();
+
+        assert!(tester
+            .find_all_widgets_by_css_class("article-h1")
+            .is_empty());
+        assert!(tester
+            .find_all_widgets_by_css_class("article-text")
+            .is_empty());
+    }
+
+    #[gtk::test]
+    fn test_article_fixture_preserves_links_images_unicode_and_metadata() {
+        let tester = ComponentTester::<ArticleRenderer>::launch(());
+
+        tester.send_input(ArticleRendererInput::SetTitle(
+            "Titolo con ünïcode".to_string(),
+        ));
+        tester.send_input(ArticleRendererInput::SetMetadata {
+            url: Some("https://www.example.com/post".to_string()),
+            description: "Descrizione 日本語".to_string(),
+            time: 1234567890.0,
+            tags: vec!["Rust".to_string()],
+        });
+        tester.send_input(ArticleRendererInput::SetContent(
+            r#"<article><h1>Heading 日本語</h1><p>Hello <a href="https://example.com/link">link</a> <strong>bold</strong></p><img src="https://example.com/image.png" alt="Image"></article>"#
+                .to_string(),
+        ));
+        tester.process_events();
+
+        let title = tester
+            .find_label_by_css_class("article-title")
+            .expect("title label");
+        assert_eq!(title.text(), "Titolo con ünïcode");
+
+        let heading = tester
+            .find_label_by_css_class("article-h1")
+            .expect("heading label");
+        assert!(heading.text().contains("Heading 日本語"));
+
+        let paragraph = tester
+            .find_label_by_css_class("article-text")
+            .expect("paragraph label");
+        assert!(paragraph
+            .label()
+            .contains(r#"<a href="https://example.com/link">"#));
+        assert!(paragraph.label().contains("<b>bold</b>"));
+
+        let load_image = tester.find_label_by_css_class("article-image");
+        assert!(load_image.is_none());
+        let image_button = tester
+            .find_all_widgets_by_type::<gtk::Button>()
+            .into_iter()
+            .find(|button| button.label().as_deref() == Some("Load Image"));
+        assert!(image_button.is_some());
+
+        assert_eq!(
+            tester
+                .find_label_by_css_class("article-domain")
+                .unwrap()
+                .text(),
+            "example.com"
+        );
+        assert_eq!(
+            tester
+                .find_label_by_css_class("article-description")
+                .unwrap()
+                .text(),
+            "Descrizione 日本語"
+        );
+        assert_eq!(tester.find_all_widgets_by_css_class("pill").len(), 1);
     }
 
     #[test]

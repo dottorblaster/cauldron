@@ -506,8 +506,8 @@ impl ArticleRenderer {
                                 picture.set_margin_bottom(20);
                                 picture.add_css_class("article-image-picture");
 
-                                let natural_width = 2048
-                                    .min(texture.width().min(container_clone2.allocated_width()));
+                                let natural_width =
+                                    2048.min(texture.width().min(container_clone2.width()));
                                 let aspect_ratio = texture.height() as f64 / texture.width() as f64;
                                 let natural_height = (natural_width as f64 * aspect_ratio) as i32;
                                 picture.set_size_request(-1, natural_height);
@@ -577,30 +577,9 @@ impl ArticleRenderer {
 
     fn bytes_to_texture(bytes: &[u8]) -> Result<gtk::gdk::Texture, Box<dyn std::error::Error>> {
         use gtk::gdk;
-        use gtk::gdk_pixbuf;
 
-        eprintln!("Converting {} bytes to texture on main thread", bytes.len());
-
-        let loader = gdk_pixbuf::PixbufLoader::new();
-        loader.write(bytes)?;
-        loader.close()?;
-
-        let pixbuf = loader.pixbuf().ok_or("Failed to get pixbuf from loader")?;
-
-        eprintln!(
-            "Successfully created pixbuf: {}x{}",
-            pixbuf.width(),
-            pixbuf.height()
-        );
-
-        let texture = gdk::Texture::for_pixbuf(&pixbuf);
-        eprintln!(
-            "Converted to texture: {}x{}",
-            texture.width(),
-            texture.height()
-        );
-
-        Ok(texture)
+        let data = gtk::glib::Bytes::from(bytes);
+        Ok(gdk::Texture::from_bytes(&data)?)
     }
 
     fn extract_text_with_formatting(&self, element: ElementRef) -> String {

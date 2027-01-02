@@ -77,11 +77,7 @@ impl Credentials {
         self
     }
 
-    pub fn with_username(mut self, username: impl Into<String>) -> Self {
-        self.username = Some(username.into());
-        self
-    }
-
+    #[cfg(test)]
     pub fn with_legacy_secret(mut self, secret: impl Into<String>) -> Self {
         let secret = secret.into();
         self.oauth_token_secret = (!secret.is_empty()).then_some(secret);
@@ -100,6 +96,7 @@ impl Credentials {
         self.username.as_deref()
     }
 
+    #[cfg(test)]
     pub fn oauth_token_secret(&self) -> Option<&str> {
         self.oauth_token_secret.as_deref()
     }
@@ -118,22 +115,6 @@ impl<'de> Deserialize<'de> for Credentials {
     {
         let value = serde_json::Value::deserialize(deserializer)?;
         parse_credentials_value(&value).map_err(de::Error::custom)
-    }
-}
-
-pub trait IntoCredentials {
-    fn as_credentials(&self) -> Credentials;
-}
-
-impl IntoCredentials for Credentials {
-    fn as_credentials(&self) -> Credentials {
-        self.clone()
-    }
-}
-
-impl IntoCredentials for TokenPair {
-    fn as_credentials(&self) -> Credentials {
-        Credentials::from_token_pair(self.clone())
     }
 }
 
@@ -290,17 +271,6 @@ pub fn load_credentials() -> Result<Option<Credentials>> {
     load_credentials_at(&credentials_path())
 }
 
-pub fn read_credentials() -> Result<Option<Credentials>> {
-    load_credentials()
-}
-
-pub fn read_credentials_at(path: &Path) -> Result<Option<Credentials>> {
-    load_credentials_at(path)
-}
-
-pub type StoredCredentials = Credentials;
-pub type AuthToken = Credentials;
-
 fn temp_path_for(path: &Path) -> PathBuf {
     let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let file_name = path
@@ -411,14 +381,6 @@ pub fn save_credentials(credentials: &Credentials) -> Result<()> {
     save_credentials_at(&credentials_path(), credentials)
 }
 
-pub fn save_tokens<T: IntoCredentials + ?Sized>(tokens: &T) -> Result<()> {
-    save_credentials(&tokens.as_credentials())
-}
-
-pub fn read_tokens() -> Result<Credentials> {
-    load_credentials()?.ok_or_else(|| anyhow!("No stored credentials"))
-}
-
 pub fn migrate_legacy_credentials_at(path: &Path) -> Result<Option<Credentials>> {
     let Some(contents) = read_contents(path)? else {
         return Ok(None);
@@ -481,10 +443,6 @@ pub fn clear_credentials_at(path: &Path) -> Result<()> {
 
 pub fn clear_credentials() -> Result<()> {
     clear_credentials_at(&credentials_path())
-}
-
-pub fn clear_tokens() -> Result<()> {
-    clear_credentials()
 }
 
 #[cfg(test)]

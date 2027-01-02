@@ -50,7 +50,6 @@ pub struct LoginDialog {
 pub enum LoginInput {
     Start,
     Cancel,
-    Dismiss,
     Closed,
     AuthUri(CallbackUri),
     Timeout {
@@ -337,12 +336,6 @@ impl Component for LoginDialog {
                 self.pending = None;
                 root.close();
                 let _ = sender.output(LoginOutput::Cancelled);
-            }
-            LoginInput::Dismiss => {
-                self.terminal = true;
-                self.generation = self.generation.wrapping_add(1);
-                self.pending = None;
-                root.close();
             }
             LoginInput::Closed => {
                 if self.terminal {

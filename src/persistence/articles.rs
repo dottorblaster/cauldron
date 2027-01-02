@@ -140,13 +140,10 @@ fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     result
 }
 
+#[cfg(test)]
 pub fn save_articles_at(path: &Path, articles: &[PersistedArticle]) -> Result<()> {
     let json = serde_json::to_vec(articles).context("Could not serialize article cache")?;
     write_atomic(path, &json)
-}
-
-pub fn save_articles(articles: &[PersistedArticle]) -> Result<()> {
-    save_articles_at(&articles_path(), articles)
 }
 
 pub fn save_library_at(path: &Path, library: &PersistedLibrary) -> Result<()> {
@@ -191,12 +188,9 @@ pub fn read_library() -> Result<Option<PersistedLibrary>> {
     read_library_at(&articles_path())
 }
 
+#[cfg(test)]
 pub fn read_articles_at(path: &Path) -> Result<Option<Vec<PersistedArticle>>> {
     Ok(read_library_at(path)?.map(|library| library.articles))
-}
-
-pub fn read_articles() -> Result<Option<Vec<PersistedArticle>>> {
-    read_articles_at(&articles_path())
 }
 
 fn remove_file_if_exists(path: &Path) -> Result<()> {

@@ -5,8 +5,6 @@ global_conf.set_quoted('PROFILE', profile)
 global_conf.set_quoted('VERSION', version + version_suffix)
 global_conf.set_quoted('GETTEXT_PACKAGE', gettext_package)
 global_conf.set_quoted('LOCALEDIR', localedir)
-global_conf.set_quoted('CONSUMER_KEY', consumer_key)
-global_conf.set_quoted('CONSUMER_SECRET', consumer_secret)
 global_conf.set_quoted('OAUTH_SCHEME', oauth_scheme)
 global_conf.set_quoted('OAUTH_BROKER_URL', oauth_broker_url)
 config = configure_file(

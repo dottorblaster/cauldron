@@ -1,11 +1,10 @@
-use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, RETRY_AFTER};
 use reqwest::{Client, Method, Response, StatusCode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use crate::config::{CONSUMER_KEY, CONSUMER_SECRET};
 use crate::persistence::token::Credentials;
 
 const BASE_URL: &str = "https://www.instapaper.com";
@@ -113,50 +112,6 @@ impl From<reqwest::Error> for InstapaperError {
     }
 }
 
-#[derive(Debug)]
-pub enum TokenError {
-    InvalidCredentials,
-    RateLimited { retry_after: Option<Duration> },
-    ServiceUnavailable { status: u16 },
-    UnexpectedStatus { status: u16 },
-    Transport(reqwest::Error),
-    MalformedResponse(String),
-}
-
-impl std::fmt::Display for TokenError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            TokenError::InvalidCredentials => write!(f, "Invalid credentials"),
-            TokenError::RateLimited { retry_after } => match retry_after {
-                Some(retry_after) => write!(
-                    f,
-                    "Rate limited; retry after {} seconds",
-                    retry_after.as_secs()
-                ),
-                None => write!(f, "Rate limited"),
-            },
-            TokenError::ServiceUnavailable { status } => {
-                write!(f, "Instapaper service is unavailable (HTTP {status})")
-            }
-            TokenError::UnexpectedStatus { status } => {
-                write!(f, "Unexpected token response (HTTP {status})")
-            }
-            TokenError::Transport(err) => write!(f, "Network error: {}", err),
-            TokenError::MalformedResponse(msg) => {
-                write!(f, "Failed to parse token response: {}", msg)
-            }
-        }
-    }
-}
-
-impl std::error::Error for TokenError {}
-
-impl From<reqwest::Error> for TokenError {
-    fn from(err: reqwest::Error) -> Self {
-        TokenError::Transport(err)
-    }
-}
-
 #[derive(Clone, Debug, Deserialize)]
 pub struct InstapaperUser {
     #[serde(alias = "user_id")]
@@ -254,13 +209,6 @@ struct ApiErrorEnvelope {
 struct ApiErrorBody {
     #[serde(default)]
     message: Option<String>,
-}
-
-#[derive(oauth1_request::Request)]
-struct XAuthRequest<'a> {
-    x_auth_username: &'a str,
-    x_auth_password: &'a str,
-    x_auth_mode: &'a str,
 }
 
 #[derive(Serialize)]
@@ -465,101 +413,12 @@ fn bearer_authorization(tokens: &Credentials) -> Result<HeaderValue, InstapaperE
     Ok(authorization)
 }
 
-fn token_error_from_response(response: &Response) -> Option<TokenError> {
-    let status = response.status();
-    if status.is_success() {
-        return None;
-    }
-    let retry_after = parse_retry_after(response.headers());
-    Some(match status.as_u16() {
-        401 => TokenError::InvalidCredentials,
-        429 => TokenError::RateLimited { retry_after },
-        500..=599 => TokenError::ServiceUnavailable {
-            status: status.as_u16(),
-        },
-        other => TokenError::UnexpectedStatus { status: other },
-    })
-}
-
 pub fn client() -> Client {
     Client::builder()
         .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECONDS))
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("Unable to build HTTP client")
-}
-
-pub async fn authenticate(
-    client: &Client,
-    username: &str,
-    password: &str,
-) -> Result<Credentials, TokenError> {
-    authenticate_at(client, BASE_URL, username, password).await
-}
-
-async fn authenticate_at(
-    client: &Client,
-    base_url: &str,
-    username: &str,
-    password: &str,
-) -> Result<Credentials, TokenError> {
-    let url = format!("{}/api/1/oauth/access_token", base_url);
-
-    let request = XAuthRequest {
-        x_auth_username: username,
-        x_auth_password: password,
-        x_auth_mode: "client_auth",
-    };
-
-    let token = oauth1_request::Token::from_parts(CONSUMER_KEY, CONSUMER_SECRET, "", "");
-
-    let auth_header = oauth1_request::post(&url, &request, &token, oauth1_request::HmacSha1::new());
-
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        AUTHORIZATION,
-        HeaderValue::from_str(&auth_header).expect("Invalid auth header"),
-    );
-    headers.insert(
-        CONTENT_TYPE,
-        HeaderValue::from_static("application/x-www-form-urlencoded"),
-    );
-
-    let body = format!(
-        "x_auth_username={}&x_auth_password={}&x_auth_mode=client_auth",
-        urlencoding::encode(username),
-        urlencoding::encode(password)
-    );
-
-    let response = client.post(&url).headers(headers).body(body).send().await?;
-
-    if let Some(error) = token_error_from_response(&response) {
-        return Err(error);
-    }
-
-    let text = response.text().await?;
-
-    let mut oauth_token = String::new();
-    let mut oauth_token_secret = String::new();
-
-    for pair in text.split('&') {
-        let mut parts = pair.splitn(2, '=');
-        if let (Some(key), Some(value)) = (parts.next(), parts.next()) {
-            match key {
-                "oauth_token" => oauth_token = value.to_string(),
-                "oauth_token_secret" => oauth_token_secret = value.to_string(),
-                _ => {}
-            }
-        }
-    }
-
-    if oauth_token.is_empty() || oauth_token_secret.is_empty() {
-        return Err(TokenError::MalformedResponse(
-            "Failed to parse OAuth tokens".to_string(),
-        ));
-    }
-
-    Ok(Credentials::new(oauth_token).with_legacy_secret(oauth_token_secret))
 }
 
 pub async fn get_bookmarks(
@@ -716,78 +575,6 @@ mod tests {
             .collect::<Vec<_>>()
             .join(",");
         format!(r#"{{"bookmarks":[{bookmarks}],"total":{total}}}"#)
-    }
-
-    #[tokio::test]
-    async fn test_authenticate_success() {
-        let mut server = Server::new_async().await;
-        let mock = server
-            .mock("POST", "/api/1/oauth/access_token")
-            .with_status(200)
-            .with_body("oauth_token=token123&oauth_token_secret=secret456")
-            .create_async()
-            .await;
-
-        let client = client();
-        let result = authenticate_at(&client, &server.url(), "testuser", "testpass").await;
-
-        mock.assert_async().await;
-        assert!(result.is_ok());
-        let tokens = result.unwrap();
-        assert_eq!(tokens.access_token, "token123");
-        assert_eq!(tokens.oauth_token_secret(), Some("secret456"));
-    }
-
-    #[tokio::test]
-    async fn test_authenticate_invalid_credentials() {
-        let mut server = Server::new_async().await;
-        let mock = server
-            .mock("POST", "/api/1/oauth/access_token")
-            .with_status(401)
-            .create_async()
-            .await;
-
-        let client = client();
-        let result = authenticate_at(&client, &server.url(), "testuser", "wrongpass").await;
-
-        mock.assert_async().await;
-        assert!(matches!(result, Err(TokenError::InvalidCredentials)));
-    }
-
-    #[tokio::test]
-    async fn test_authenticate_service_unavailable() {
-        let mut server = Server::new_async().await;
-        let mock = server
-            .mock("POST", "/api/1/oauth/access_token")
-            .with_status(503)
-            .create_async()
-            .await;
-
-        let client = client();
-        let result = authenticate_at(&client, &server.url(), "testuser", "testpass").await;
-
-        mock.assert_async().await;
-        assert!(matches!(
-            result,
-            Err(TokenError::ServiceUnavailable { status: 503 })
-        ));
-    }
-
-    #[tokio::test]
-    async fn test_authenticate_parse_error() {
-        let mut server = Server::new_async().await;
-        let mock = server
-            .mock("POST", "/api/1/oauth/access_token")
-            .with_status(200)
-            .with_body("invalid_response")
-            .create_async()
-            .await;
-
-        let client = client();
-        let result = authenticate_at(&client, &server.url(), "testuser", "testpass").await;
-
-        mock.assert_async().await;
-        assert!(matches!(result, Err(TokenError::MalformedResponse(_))));
     }
 
     #[tokio::test]
@@ -1152,28 +939,6 @@ mod tests {
             }
             other => panic!("unexpected error: {other:?}"),
         }
-    }
-
-    #[tokio::test]
-    async fn token_rate_limit_exposes_retry_after() {
-        let mut server = Server::new_async().await;
-        let mock = server
-            .mock("POST", "/api/1/oauth/access_token")
-            .with_status(429)
-            .with_header("retry-after", "30")
-            .create_async()
-            .await;
-
-        let client = client();
-        let result = authenticate_at(&client, &server.url(), "testuser", "testpass").await;
-
-        mock.assert_async().await;
-        assert!(matches!(
-            result,
-            Err(TokenError::RateLimited {
-                retry_after: Some(retry_after)
-            }) if retry_after == Duration::from_secs(30)
-        ));
     }
 
     #[tokio::test]

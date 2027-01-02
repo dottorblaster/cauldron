@@ -65,6 +65,10 @@ cp .dev.vars.example .dev.vars
 npx wrangler dev --config wrangler.dev.toml
 ```
 
+Desktop builds default to the deployed production broker. To point a local
+desktop build at this broker instead, pass
+`-Doauth_broker_url=http://localhost:8787` to `meson setup`.
+
 The broker has its own `Cargo.toml` and `Cargo.lock` and is excluded from the
 root Cargo workspace. Worker dependencies therefore never enter desktop
 vendoring or Flatpak builds.

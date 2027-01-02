@@ -86,8 +86,16 @@ impl std::fmt::Display for InstapaperError {
                 write_error(f, "Not found", *status, message)
             }
             InstapaperError::RateLimited {
-                status, message, ..
-            } => write_error(f, "Rate limited", *status, message),
+                status,
+                message,
+                retry_after,
+            } => {
+                write_error(f, "Rate limited", *status, message)?;
+                if let Some(retry_after) = retry_after {
+                    write!(f, " (retry after {}s)", retry_after.as_secs())?;
+                }
+                Ok(())
+            }
             InstapaperError::Server { status, message } => {
                 write_error(f, "Instapaper service error", *status, message)
             }

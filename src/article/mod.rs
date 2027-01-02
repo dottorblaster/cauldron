@@ -7,6 +7,7 @@ use relm4::gtk;
 use gtk::prelude::*;
 
 use crate::network::instapaper::InstapaperBookmark;
+use url::Url;
 
 pub use renderer::{ArticleRenderer, ArticleRendererInput};
 
@@ -157,6 +158,56 @@ impl Article {
             .suffix(&card)
             .build()
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReaderError {
+    MissingUrl,
+    UnsupportedUrl,
+    Download,
+    Extraction,
+}
+
+impl ReaderError {
+    pub fn message(&self) -> String {
+        match self {
+            ReaderError::MissingUrl => {
+                gettext("This bookmark has no URL, so its content cannot be loaded.")
+            }
+            ReaderError::UnsupportedUrl => {
+                gettext("This bookmark's URL cannot be loaded in the reader.")
+            }
+            ReaderError::Download => gettext("Could not download the article content."),
+            ReaderError::Extraction => gettext("Could not extract the article content."),
+        }
+    }
+}
+
+impl std::fmt::Display for ReaderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message())
+    }
+}
+
+impl std::error::Error for ReaderError {}
+
+pub fn parse_supported_url(raw: &str) -> Option<Url> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let url = Url::parse(raw).ok()?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return None;
+    }
+    Some(url)
+}
+
+pub fn resolve_reader_url(raw: Option<&str>) -> Result<Url, ReaderError> {
+    let Some(raw) = raw.map(str::trim).filter(|raw| !raw.is_empty()) else {
+        return Err(ReaderError::MissingUrl);
+    };
+    parse_supported_url(raw).ok_or(ReaderError::UnsupportedUrl)
 }
 
 pub fn publisher_client() -> reqwest::Client {
@@ -510,6 +561,45 @@ mod tests {
             widget_inspection::find_all_descendants_by_css_class(&suffix, "pill").is_empty(),
             "Articles without tags should not render any pills"
         );
+    }
+
+    #[test]
+    fn parse_supported_url_only_accepts_http_urls_with_hosts() {
+        assert_eq!(
+            parse_supported_url("https://example.com/article")
+                .unwrap()
+                .as_str(),
+            "https://example.com/article"
+        );
+        assert_eq!(
+            parse_supported_url("http://127.0.0.1:8080/article")
+                .unwrap()
+                .as_str(),
+            "http://127.0.0.1:8080/article"
+        );
+        assert!(parse_supported_url("").is_none());
+        assert!(parse_supported_url("example.com/article").is_none());
+        assert!(parse_supported_url("ftp://example.com/article").is_none());
+        assert!(parse_supported_url("file:///tmp/article.html").is_none());
+        assert!(parse_supported_url("javascript:alert(1)").is_none());
+    }
+
+    #[test]
+    fn resolve_reader_url_distinguishes_missing_and_unsupported_urls() {
+        assert_eq!(resolve_reader_url(None), Err(ReaderError::MissingUrl));
+        assert_eq!(
+            resolve_reader_url(Some("   ")),
+            Err(ReaderError::MissingUrl)
+        );
+        assert_eq!(
+            resolve_reader_url(Some("ftp://example.com/article")),
+            Err(ReaderError::UnsupportedUrl)
+        );
+        assert_eq!(
+            resolve_reader_url(Some("not a url")),
+            Err(ReaderError::UnsupportedUrl)
+        );
+        assert!(resolve_reader_url(Some("https://example.com/article")).is_ok());
     }
 
     #[tokio::test]

@@ -15,7 +15,8 @@ use gtk::{gio, glib};
 use gettextrs::{gettext, pgettext};
 
 use crate::article::{
-    article_from_bookmark, sort_articles, Article, ArticleRenderer, ArticleRendererInput,
+    article_from_bookmark, parse_supported_url, resolve_reader_url, sort_articles, Article,
+    ArticleRenderer, ArticleRendererInput, ReaderError,
 };
 use crate::config::{APP_ID, PROFILE};
 use crate::modals::about::AboutDialog;
@@ -290,7 +291,7 @@ pub(super) enum CommandMsg {
         session: SessionId,
         request_id: RequestId,
         item_id: String,
-        html: String,
+        result: Result<String, ReaderError>,
     },
     ArchiveCompleted {
         session: SessionId,
@@ -466,10 +467,14 @@ impl Component for App {
                                     },
                                     gtk::Button {
                                         set_icon_name: "edit-copy-symbolic",
+                                        #[watch]
+                                        set_sensitive: model.article_url().is_some(),
                                         connect_clicked => AppMsg::CopyArticleUrl
                                     },
                                     gtk::Button {
                                         set_icon_name: "compass-symbolic",
+                                        #[watch]
+                                        set_sensitive: model.article_url().is_some(),
                                         connect_clicked => AppMsg::OpenArticle
                                     },
                                 },
@@ -485,7 +490,7 @@ impl Component for App {
                                 set_hexpand: true,
                                  gtk::Label {
                                     #[watch]
-                                    set_visible: model.article_html.is_none(),
+                                    set_visible: model.article_item_id.is_none(),
                                     add_css_class: "title-1",
                                     set_hexpand: true,
                                     set_text: &gettext("Select an article"),
@@ -493,7 +498,7 @@ impl Component for App {
                                 #[local_ref]
                                 article_renderer_widget -> gtk::ScrolledWindow {
                                     #[watch]
-                                    set_visible: model.article_html.is_some(),
+                                    set_visible: model.article_item_id.is_some(),
                                 },
                             }
                         },
@@ -715,9 +720,11 @@ impl Component for App {
                 }
             }
             AppMsg::ArticleSelected(title, uri, item_id, description, time, tags) => {
+                let reader_url = resolve_reader_url(uri.as_deref());
                 self.article_title = Some(title.clone());
                 self.article_uri = Some(uri.clone());
                 self.article_item_id = Some(item_id.clone());
+                self.article_html = None;
 
                 self.article_renderer
                     .emit(ArticleRendererInput::SetTitle(title));
@@ -725,30 +732,33 @@ impl Component for App {
                 self.article_renderer
                     .emit(ArticleRendererInput::SetMetadata {
                         url: uri.clone(),
-                        description: description.clone(),
+                        description,
                         time,
                         tags,
                     });
+                self.article_renderer
+                    .emit(ArticleRendererInput::ClearContent);
 
                 let session = self.session_id;
-                if let Some(uri) = uri {
-                    if let Some(request_id) = self.tracker.start_reader(session) {
-                        sender.oneshot_command(async move {
-                            let article = get_html(Some(uri)).await;
-                            let html = Readability::extract(&article, None)
-                                .await
-                                .unwrap_or_default();
-                            CommandMsg::ScrapedArticle {
-                                session,
-                                request_id,
-                                item_id,
-                                html,
-                            }
-                        });
+                match reader_url {
+                    Ok(url) => {
+                        if let Some(request_id) = self.tracker.start_reader(session) {
+                            sender.oneshot_command(async move {
+                                let result = get_html(Some(url.to_string())).await;
+                                CommandMsg::ScrapedArticle {
+                                    session,
+                                    request_id,
+                                    item_id,
+                                    result,
+                                }
+                            });
+                        }
                     }
-                } else {
-                    self.tracker.invalidate_reader();
-                    self.article_html = None;
+                    Err(error) => {
+                        self.tracker.invalidate_reader();
+                        self.article_renderer
+                            .emit(ArticleRendererInput::SetError(error.message()));
+                    }
                 }
             }
             AppMsg::StartLogin => {
@@ -897,18 +907,25 @@ impl Component for App {
                 }
             }
             AppMsg::CopyArticleUrl => {
-                if let Some(Some(uri)) = self.article_uri.clone() {
-                    let _ = crate::persistence::clipboard::copy(&uri);
-                    let toast = adw::Toast::builder()
-                        .title(&gettext("URL copied to clipboard"))
-                        .timeout(3000)
-                        .build();
-                    self.toaster.add_toast(toast);
+                let Some(url) = self.article_url() else {
+                    return;
+                };
+                match crate::persistence::clipboard::copy(url.as_str()) {
+                    Ok(()) => self.show_toast(gettext("URL copied to clipboard"), 3),
+                    Err(error) => {
+                        self.show_toast(format!("{}: {}", gettext("Could not copy URL"), error), 5)
+                    }
                 }
             }
             AppMsg::OpenArticle => {
-                if let Some(Some(uri)) = self.article_uri.clone() {
-                    open::that(uri).expect("Could not open the browser");
+                let Some(url) = self.article_url() else {
+                    return;
+                };
+                if let Err(error) = open::that(url.as_str()) {
+                    self.show_toast(
+                        format!("{}: {}", gettext("Could not open article"), error),
+                        5,
+                    );
                 }
             }
             AppMsg::ShowAddBookmarkDialog => {
@@ -1040,6 +1057,8 @@ impl Component for App {
                             self.article_title = None;
                             self.article_uri = None;
                             self.article_item_id = None;
+                            self.article_renderer
+                                .emit(ArticleRendererInput::ClearContent);
                             self.tracker.invalidate_reader();
                         }
                     }
@@ -1069,7 +1088,7 @@ impl Component for App {
                 session,
                 request_id,
                 item_id,
-                html,
+                result,
             } => {
                 if !self.tracker.complete_reader(
                     session,
@@ -1079,9 +1098,18 @@ impl Component for App {
                 ) {
                     return;
                 }
-                self.article_html = Some(html.clone());
-                self.article_renderer
-                    .emit(ArticleRendererInput::SetContent(html));
+                match result {
+                    Ok(html) => {
+                        self.article_html = Some(html.clone());
+                        self.article_renderer
+                            .emit(ArticleRendererInput::SetContent(html));
+                    }
+                    Err(error) => {
+                        self.article_html = None;
+                        self.article_renderer
+                            .emit(ArticleRendererInput::SetError(error.message()));
+                    }
+                }
             }
             CommandMsg::ArchiveCompleted {
                 session,
@@ -1118,6 +1146,13 @@ impl Component for App {
 }
 
 impl App {
+    fn article_url(&self) -> Option<Url> {
+        self.article_uri
+            .as_ref()
+            .and_then(|uri| uri.as_deref())
+            .and_then(parse_supported_url)
+    }
+
     fn start_new_session(&mut self) -> SessionId {
         let session = self.tracker.new_session();
         self.session_id = session;
@@ -1197,7 +1232,7 @@ impl App {
         self.article_uri = None;
         self.article_item_id = None;
         self.article_renderer
-            .emit(ArticleRendererInput::SetContent(String::new()));
+            .emit(ArticleRendererInput::ClearContent);
         self.tracker.invalidate_reader();
         self.all_articles.clear();
         self.search_query.clear();
@@ -1292,6 +1327,8 @@ impl App {
             self.article_title = None;
             self.article_uri = None;
             self.article_item_id = None;
+            self.article_renderer
+                .emit(ArticleRendererInput::ClearContent);
             self.tracker.invalidate_reader();
         }
         if self.selected_item_id.as_deref() == Some(item_id) {
@@ -1469,24 +1506,38 @@ fn build_shortcuts_dialog() -> adw::ShortcutsDialog {
     dialog
 }
 
-async fn get_html(source_url: Option<String>) -> String {
-    let source_url = source_url.map(|url| Url::parse(&url).expect("invalid source url"));
+async fn get_html(source_url: Option<String>) -> Result<String, ReaderError> {
+    let source_url = resolve_reader_url(source_url.as_deref())?;
+    let article = FullTextParser::download(
+        &source_url,
+        &crate::article::publisher_client(),
+        None,
+        &FtrConfigEntry::default(),
+    )
+    .await
+    .map_err(|_| ReaderError::Download)?;
 
-    if let Some(source_url) = source_url {
-        match FullTextParser::download(
-            &source_url,
-            &crate::article::publisher_client(),
-            None,
-            &FtrConfigEntry::default(),
-        )
+    let html = Readability::extract(&article, Some(source_url))
         .await
-        {
-            Ok(html) => html,
-            Err(_err) => "".to_owned(),
-        }
-    } else {
-        unreachable!()
+        .map_err(|_| ReaderError::Extraction)?;
+    if !has_readable_content(&html) {
+        return Err(ReaderError::Extraction);
     }
+
+    Ok(html)
+}
+
+fn has_readable_content(html: &str) -> bool {
+    let document = scraper::Html::parse_document(html);
+    if document
+        .root_element()
+        .text()
+        .any(|text| !text.trim().is_empty())
+    {
+        return true;
+    }
+    let selector = scraper::Selector::parse("img, video, audio, iframe").unwrap();
+    document.select(&selector).next().is_some()
 }
 
 #[cfg(test)]
@@ -1503,6 +1554,96 @@ mod tests {
             time: 0.0,
             tags,
         }
+    }
+
+    const ARTICLE_FIXTURE: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Fixture Title</title>
+<meta name="author" content="Fixture Author">
+<meta property="article:published_time" content="2024-01-02T03:04:05Z">
+</head>
+<body>
+<article>
+<header><h1>Fixture Heading</h1></header>
+<p>First paragraph with a <a href="/related">related link</a> and Unicode: café 日本語.</p>
+<h2>Fixture Subheading</h2>
+<p>Second paragraph with enough words to be scored as meaningful article content by the readability extractor.</p>
+<figure><img src="/image.png" alt="Fixture image"><figcaption>Image caption</figcaption></figure>
+<p>Third paragraph continuing the article body with <strong>strong emphasis</strong> and <em>italic emphasis</em>.</p>
+<p>Fourth paragraph with additional prose so that the extraction algorithm identifies the article body reliably.</p>
+<blockquote>Fixture quote</blockquote>
+<ul><li>First item</li><li>Second item</li></ul>
+</article>
+</body>
+</html>"#;
+
+    #[tokio::test]
+    async fn get_html_extracts_public_article_fixture() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("GET", "/article")
+            .match_header("authorization", mockito::Matcher::Missing)
+            .with_status(200)
+            .with_header("content-type", "text/html; charset=utf-8")
+            .with_body(ARTICLE_FIXTURE)
+            .create_async()
+            .await;
+
+        let html = get_html(Some(format!("{}/article", server.url())))
+            .await
+            .expect("fixture should extract");
+
+        mock.assert_async().await;
+        assert!(html.contains("Fixture Heading"));
+        assert!(html.contains("Fixture Subheading"));
+        assert!(html.contains("日本語"));
+        assert!(html.contains("café"));
+        assert!(html.contains(r#"href="http://"#));
+        assert!(html.contains(r#"src="http://"#));
+        assert!(html.contains("<strong>") || html.contains("<b>"));
+        assert!(html.contains("<em>") || html.contains("<i>"));
+        assert!(html.contains("Fixture quote"));
+    }
+
+    #[tokio::test]
+    async fn get_html_rejects_missing_and_unsupported_urls_without_downloading() {
+        assert_eq!(get_html(None).await, Err(ReaderError::MissingUrl));
+        assert_eq!(
+            get_html(Some("ftp://example.com/article".to_string())).await,
+            Err(ReaderError::UnsupportedUrl)
+        );
+        assert_eq!(
+            get_html(Some("file:///tmp/article.html".to_string())).await,
+            Err(ReaderError::UnsupportedUrl)
+        );
+    }
+
+    #[tokio::test]
+    async fn get_html_reports_download_failure() {
+        let server = mockito::Server::new_async().await;
+        let url = format!("{}/article", server.url());
+        drop(server);
+
+        assert_eq!(get_html(Some(url)).await, Err(ReaderError::Download));
+    }
+
+    #[tokio::test]
+    async fn get_html_reports_extraction_failure() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("GET", "/empty")
+            .with_status(200)
+            .with_header("content-type", "text/plain")
+            .with_body("not html content")
+            .create_async()
+            .await;
+
+        let result = get_html(Some(format!("{}/empty", server.url()))).await;
+
+        mock.assert_async().await;
+        assert_eq!(result, Err(ReaderError::Extraction));
     }
 
     #[test]
